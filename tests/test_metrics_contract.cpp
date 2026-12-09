@@ -1,4 +1,5 @@
 #include "serve/metrics_json.h"
+#include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
 
@@ -186,6 +187,28 @@ int main() {
         failures += check(!ran_ablated(unread, dynamic) && ran_ablated(unread, always) &&
                               !ran_ablated(unread, infernix::EngineOptions{}),
                           "no gate decision: ablated exactly when the sidecar is always on");
+        // A forced request (`ablation` on or off) ran as it asked: it has no gate decision.
+        failures += check(ran_ablated(unread, dynamic, infernix::AblationRequest::On) &&
+                              !ran_ablated(unread, dynamic, infernix::AblationRequest::Off) &&
+                              !ran_ablated(unread, dynamic, infernix::AblationRequest::Auto),
+                          "a forced request: ablated exactly when it asked for on");
+
+        // On and off need an Engine that can switch one request's cut; auto is always accepted.
+        const auto refusal = [](infernix::AblationRequest requested, bool per_request) -> std::string {
+            try {
+                require_ablation_available(requested, per_request);
+            } catch (const ApiException& exception) {
+                return exception.error().param + "/" + exception.error().code;
+            }
+            return {};
+        };
+        failures += check(refusal(infernix::AblationRequest::Auto, false).empty() &&
+                              refusal(infernix::AblationRequest::On, true).empty() &&
+                              refusal(infernix::AblationRequest::Off, true).empty(),
+                          "auto, or on and off where they can be honoured, was refused");
+        failures += check(refusal(infernix::AblationRequest::On, false) == "ablation/ablation_unavailable" &&
+                              refusal(infernix::AblationRequest::Off, false) == "ablation/ablation_unavailable",
+                          "on or off was accepted by a server that cannot switch a request's ablation");
 
         GenerationOutcome cut = outcome;
         cut.prefilled_tokens  = prefilled_prompt_tokens(probed);

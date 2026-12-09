@@ -189,6 +189,15 @@ int test_envelope_and_field_policy() {
         failures += check(api_param([&] { (void)parse(body); }) == "loop_passes",
                           "loop_passes " + bad.dump() + " was accepted");
     }
+    // ablation: on and off reach the Engine; absent is auto; anything else is refused on the field.
+    body = base_request();
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::Auto, "no ablation is not auto");
+    body["ablation"] = "off";
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::Off, "ablation off was dropped");
+    body["ablation"] = "on";
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::On, "ablation on was dropped");
+    body["ablation"] = "maybe";
+    failures += check(api_param([&] { (void)parse(body); }) == "ablation", "ablation \"maybe\" was accepted");
     return failures;
 }
 

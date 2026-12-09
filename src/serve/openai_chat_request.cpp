@@ -1031,6 +1031,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
     parse_loop_passes(body, output.generation);
+    output.generation.ablation = parse_ablation(body);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;

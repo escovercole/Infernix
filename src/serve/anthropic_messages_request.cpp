@@ -2242,6 +2242,7 @@ AnthropicMessagesRequest parse_anthropic_messages_request(const Json& body,
     result.hide_thinking = thinking_display_hidden(body);
     parse_generation_fields(body, result.generation);
     parse_loop_passes(body, result.generation);
+    result.generation.ablation = parse_ablation(body);
     if (result.prewarm) {
         // Cache pre-warming (Anthropic's max_tokens:0): the request writes the prefix cache at its breakpoints and
         // answers with no content. The prefill publishes the breakpoints' snapshots as for any request; the Engine

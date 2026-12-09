@@ -75,9 +75,18 @@ std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) 
     return result.computed_prefill_tokens;
 }
 
-bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine) noexcept {
+bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine,
+                 infernix::AblationRequest requested) noexcept {
+    if (requested != infernix::AblationRequest::Auto) { return requested == infernix::AblationRequest::On; }
     if (result.ablation_gate) { return result.ablation_gate->cut; }
     return !engine.ablate_sidecar_path.empty() && !engine.dynamic_ablation;
+}
+
+void require_ablation_available(infernix::AblationRequest requested, bool per_request_ablation) {
+    if (requested == infernix::AblationRequest::Auto || per_request_ablation) { return; }
+    bad_request("ablation \"" + std::string(infernix::ablation_request_name(requested)) +
+                    "\" needs a server running --dynamic-ablation on; this one cannot switch a request's ablation",
+                "ablation", "ablation_unavailable");
 }
 
 std::string vision_overflow_note(const infernix::ContextLengthDetails& details) {
@@ -496,7 +505,9 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     : options_(std::move(options)) {
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
-    resolve_model_defaults(options_, engine_->load_summary().architecture);
+    const infernix::LoadSummary load = engine_->load_summary();
+    resolve_model_defaults(options_, load.architecture);
+    per_request_ablation_ = load.per_request_ablation;
     // The bytes, not the validated text: a window starts and ends on a token, so its first and last
     // character are usually cut, and the tracker replaces those bytes itself. Always kept: the
     // `req#N done` line names a miss's kind, the request JSONL carries the whole record.
@@ -589,6 +600,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     prepared.thinking_budget      = request_options.execution.thinking.budget;
     prepared.reasoning_effort     = semantics.reasoning_effort;
     prepared.preserve_thinking    = semantics.preserve_thinking;
+    prepared.ablation             = request.ablation;
+    require_ablation_available(request.ablation, per_request_ablation_);
     const bool request_has_media  = request.media_item_count() != 0;
     if (request_has_media && !options_.enable_vision) {
         const std::invalid_argument error("Vision is disabled for this server");
@@ -822,7 +835,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.speculative                 = std::move(result.speculative);
     outcome.ablation_gate               = result.ablation_gate;
     outcome.prefilled_tokens            = prefilled_prompt_tokens(result);
-    outcome.ablated                     = ran_ablated(result, engine_->options());
+    outcome.ablated                     = ran_ablated(result, engine_->options(), prepared.ablation);
     outcome.expert_cache                = result.expert_cache;
     outcome.ngram_archive               = result.ngram_archive;
     if (prefix_misses_ != nullptr && !prepared.prompt_ids.empty()) {

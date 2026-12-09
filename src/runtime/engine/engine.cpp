@@ -206,6 +206,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.readout_tokens          = std::move(options.execution.readout_tokens);
     resolved.execution.constraint              = std::move(options.execution.constraint);
     resolved.execution.publish_endpoint        = !options.execution.decision;
+    resolved.execution.ablation                = options.execution.ablation;
     resolved.decision                          = options.execution.decision;
     resolved.stop                            = std::move(options.stop);
     resolved.output                            = options.output;
@@ -856,6 +857,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     if (prompt.impl_->templated) {
         resolved_options.execution.templated_thinking = prompt.impl_->summary.starts_in_reasoning;
+    }
+    if (resolved_options.execution.ablation != AblationRequest::Auto && !impl_->load.per_request_ablation) {
+        throw std::invalid_argument("this Engine cannot switch one request's ablation (--dynamic-ablation on)");
     }
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     const auto in_domain = [&](TokenId id) {

@@ -142,7 +142,12 @@ request_error_to_api_error(const infernix::RequestError& exception,
 
 // GenerationOutcome::ablated of one generation: under --dynamic-ablation on its gate's decision (stock when the gate did
 // not read the prompt), otherwise whether `engine` has a sidecar.
-[[nodiscard]] bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine) noexcept;
+// A forced request (`ablation` on or off) ran as it asked.
+[[nodiscard]] bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine,
+                               infernix::AblationRequest requested = infernix::AblationRequest::Auto) noexcept;
+// `ablation` on and off need an Engine that can switch one request's cut (LoadSummary::per_request_ablation:
+// --dynamic-ablation on); elsewhere they are a 400 ablation_unavailable. Auto is always accepted.
+void require_ablation_available(infernix::AblationRequest requested, bool per_request_ablation);
 
 // The sentence a context-overflow message appends for an aggregate vision overflow
 // (ContextLengthDetails::vision): its counts are image tokens against the per-prompt vision budget.
@@ -170,6 +175,7 @@ struct PreparedRequest {
     std::optional<std::uint32_t> thinking_budget;
     std::optional<infernix::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    infernix::AblationRequest ablation = infernix::AblationRequest::Auto;
     std::shared_ptr<RequestLifetime> lifetime;
     // With the request JSONL: the prompt's token 4-grams (hashed, sorted, unique), for the outcome's
     // output-overlap figure, and its token ids, for the prefix-miss record; empty otherwise.
@@ -376,6 +382,7 @@ private:
 
     ServeOptions options_;
     std::unique_ptr<infernix::Engine> engine_;
+    bool per_request_ablation_ = false; // engine_'s LoadSummary::per_request_ablation
     // The recent contexts behind GenerationOutcome::prefix_miss.
     std::unique_ptr<PrefixMissTracker> prefix_misses_;
     std::shared_ptr<RequestCapacity> request_capacity_;

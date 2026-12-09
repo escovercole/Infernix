@@ -36,6 +36,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
                                   : std::nullopt;
     context.preserve_thinking                 = prepared.preserve_thinking;
     context.preserve_thinking_semantic_change = metadata.preserve_thinking_semantic_change;
+    context.ablation                          = prepared.ablation;
     context.reasoning                         = metadata.reasoning;
     context.sampling                          = prepared.sampling;
     if (narrows_top_k(request.sampling)) { context.narrowed_top_k = request.sampling.top_k; }

@@ -1031,6 +1031,26 @@ int test_reasoning_and_extensions() {
                           "loop_passes " + bad.dump() + " was accepted");
     }
 
+    // ablation (docs/ablate.md#per-request-override): auto, on or off; absent or null is auto; anything else is
+    // refused on the field.
+    body = base_request();
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::Auto, "no ablation is not auto");
+    body["ablation"] = "on";
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::On, "ablation on was dropped");
+    body["ablation"] = "off";
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::Off, "ablation off was dropped");
+    body["ablation"] = "auto";
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::Auto, "ablation auto misread");
+    body["ablation"] = nullptr;
+    failures += check(parse(body).generation.ablation == infernix::AblationRequest::Auto, "a null ablation not auto");
+    for (const Json& bad : {Json("ON"), Json(""), Json(true), Json(1)}) {
+        body             = base_request();
+        body["ablation"] = bad;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "ablation" && error.type == "invalid_request_error",
+                          "ablation " + bad.dump() + " was accepted");
+    }
+
     // vLLM's sampler-shaping fields: neutral values accepted, behavior-requesting ones refused (HB-01).
     body                      = base_request();
     body["min_tokens"]        = 0;

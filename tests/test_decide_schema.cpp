@@ -141,6 +141,12 @@ void test_options_and_order() {
     body["questions"]["second"]["instructions"] = "Is it?";
     body["questions"]["second"]["criteria"]["false"] = "Definitely not";
     const DecideRequest request = parse_decide_request(body, 300);
+    check(request.ablation == infernix::AblationRequest::Auto, "no ablation is not auto");
+    Json forced        = body;
+    forced["ablation"] = "off";
+    check(parse_decide_request(forced, 300).ablation == infernix::AblationRequest::Off, "ablation off was dropped");
+    forced["ablation"] = 0;
+    check(!api_code(forced).empty(), "ablation 0 was accepted");
     check(request.questions.size() == 2 && request.questions[0].id == "first" &&
               request.questions[1].id == "second",
           "questions keep the order they were written");
