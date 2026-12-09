@@ -19,7 +19,8 @@
 //     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
 //     table warm or empty); a multi-layer gate's score is its weighted sum; each thinking form takes its own threshold;
 //     templated /v1/score windows gated, ungated, raw ones stock; a conversation stays cut from the first user turn
-//     that fires (table empty or warm); refusals by name. With the nonzero adapter beside the sidecar, an ungated reply
+//     that fires (table empty or warm); refusals by name. A request's `ablation` off on a prompt the gate cuts is the
+//     run without --ablate, on on one it leaves the always-on cut's, with no decision reported and the table untouched. With the nonzero adapter beside the sidecar, an ungated reply
 //     is the adapter run's and a gated one the adapter's with the always-on cut.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
@@ -693,6 +694,47 @@ int main() {
                         "dynamic: a gated " + r + " reports another decision or score");
             }
             std::cout << "dynamic: ungated = no --ablate, gated = always on\n";
+            // A request's `ablation` (docs/ablate.md#per-request-override) overrides the gate: off where it cuts every
+            // request, on where it cuts none. Then the same replies auto are probed as on a fresh Engine.
+            {
+                const auto forced = [&](infernix::Engine& engine, std::size_t i, infernix::AblationRequest ablation) {
+                    infernix::RequestOptions options = reply_options(i);
+                    options.execution.ablation       = ablation;
+                    return engine.generate(reply_prompt(engine, i), options);
+                };
+                {
+                    infernix::Engine cuts_all = infernix::test::start_engine(dynamic(1, -1e30, "forced_every"));
+                    require(cuts_all.load_summary().per_request_ablation, "forced: the load summary says a request may switch");
+                    for (std::size_t i = 0; i < stock.size(); ++i) {
+                        const std::string r = "reply " + std::to_string(i);
+                        const infernix::GenerationResult off = forced(cuts_all, i, infernix::AblationRequest::Off);
+                        require(off.generated_token_ids == stock[i].generated_token_ids,
+                                "forced: off on a prompt the gate cuts differs from the run without --ablate (" + r + ")");
+                        require(!off.ablation_gate, "forced: a forced-off " + r + " reported a gate decision");
+                        const infernix::GenerationResult again = cuts_all.generate(reply_prompt(cuts_all, i), reply_options(i));
+                        require(again.ablation_gate && again.ablation_gate->cut && again.ablation_gate->stock_prefill_tokens > 0,
+                                "forced: an auto " + r + " after a forced-off one was not probed (the table learnt its turn)");
+                        require(again.generated_token_ids == always[i].generated_token_ids,
+                                "forced: the auto " + r + " after a forced-off one differs from the always-on cut");
+                    }
+                } // one Engine at a time
+                infernix::Engine cuts_none = infernix::test::start_engine(dynamic(1, 1e30, "forced_never"));
+                for (std::size_t i = 0; i < stock.size(); ++i) {
+                    const std::string r = "reply " + std::to_string(i);
+                    const infernix::GenerationResult on = forced(cuts_none, i, infernix::AblationRequest::On);
+                    require(on.generated_token_ids == always[i].generated_token_ids,
+                            "forced: on on a prompt the gate leaves differs from the always-on cut (" + r + ")");
+                    require(!on.ablation_gate, "forced: a forced-on " + r + " reported a gate decision");
+                    const infernix::GenerationResult again = cuts_none.generate(reply_prompt(cuts_none, i), reply_options(i));
+                    require(again.ablation_gate && !again.ablation_gate->cut &&
+                                again.generated_token_ids == stock[i].generated_token_ids,
+                            "forced: the auto " + r + " after a forced-on one is not the stock run");
+                }
+                const infernix::RuntimeStats stats = cuts_none.runtime_stats();
+                require(stats.ablation_gate_cuts == 0 && stats.ablation_gate_probes == stock.size(),
+                        "forced: a forced request was counted as a gate decision");
+            }
+            std::cout << "dynamic: forced off = no --ablate, forced on = always on, the table untouched\n";
             // With the nonzero adapter beside the sidecar: an ungated reply is the adapter run's, a gated one the
             // adapter's with the always-on cut.
             {
