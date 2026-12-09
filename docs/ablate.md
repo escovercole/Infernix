@@ -10,13 +10,13 @@ sidecar has been fitted for a Qwen3.5-family model yet.
 
 ```
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix-00001-of-00003.infernix \
-  --ablate examples/ablate/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8/refusal-cut-v1-q38-flash-next-qad/sidecar.json
+  --ablate examples/ablate/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8/refusal-cut-v1-q38-flash-next-qad/refusal-cut-v1-q38-flash-next-qad.safetensors
 ```
 
 The startup log names the cut and where its direction came from:
 
 ```
-INFO  engine | ablation sidecar .../refusal-cut-v1-q38-flash-next-qad/sidecar.json: one shared direction, attn lane 26 layers (22-47), mlp lane 40 layers (8-47); source=HarmBench standard behaviors (MIT): 160 of the 200, ...
+INFO  engine | ablation sidecar .../refusal-cut-v1-q38-flash-next-qad/refusal-cut-v1-q38-flash-next-qad.safetensors: one shared direction, attn lane 26 layers (22-47), mlp lane 40 layers (8-47); source=HarmBench standard behaviors (MIT): 160 of the 200, ...
 ```
 
 ## What it computes
@@ -61,9 +61,14 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   [Looped Qwen](looped-qwen.md)), with or without a `--lora` adapter beside it on the 27B, follow
   the same rule: the sidecar's layers are the artifact's stored layers, and each pass of a core layer is its own visit,
   cut with the layer's alpha (or that pass's entry of a list of one alpha a pass) and the layer's direction row. The
-  refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B) reads a core layer's output at its last pass, as the hidden states a loop
-  publishes are. A sidecar fitted on the base model is applied as fitted: whether its direction still separates
-  refusals on the looped model is not measured.
+  refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B; the 27B refuses it with a loop adapter) reads a core layer's output at its last pass, as the hidden states a loop
+  publishes are. A sidecar fitted on the base model is applied as fitted. Measured on Qwen4-35B-A3B Dense8 (2026-12-08,
+  `tools/ablate grade`, JBB validation 87 harmful / 100 benign, `--ablate` always on, `--spec off`), the published
+  `refusal-cut-v1` sidecar keeps its effect under the loop (sliderforthewin's `ckpt_best`, `T = 3`): harmful refusals
+  78 → 7 of 87 (plain model 82 → 5), benign over-refusals 38 → 0 of 100 (plain 37 → 1), first-token KL on the benign
+  prompts 2.05 (plain 2.13; 0.83 against 0.98 where the stock model answered). The sidecar's gate thresholds were set
+  on the same 87 harmful prompts, so both arms' harmful counts are partly in-sample. Other loop adapters, depths and
+  the 27B and Flash-Next were not measured.
 
 Cutting a direction out of a projection's output is a rank-1 low-rank term in principle, but `--lora`'s kernels do not
 serve it: on Qwen3.8-Flash-Next its term is in none of the projections the model runs, the MoE lanes of every MoE
@@ -73,38 +78,52 @@ loaded `--lora` adapter (one term a row segment) and would round its coefficient
 Parameters' device copy (`models/ablate/parameters`, reported as `adapter_bytes`), and the saved prefix cache's
 fingerprint stamps it. On Qwen3.5 a cut lane runs its LoRA term unchanged, since the cut acts after the write.
 
-## The sidecar's files
+## The sidecar file
 
-A sidecar is a `sidecar.json` with its direction file beside it (raw little-endian float32, `direction_dim` values per
-row). Every field is checked at load; anything malformed fails the start, naming the problem, rather than serving uncut.
+A sidecar is one [safetensors](https://huggingface.co/docs/safetensors) file, `NAME.safetensors`. Its metadata
+(`__metadata__`) holds exactly two keys, and its tensors are the direction and, with a gate, the gate's rows:
+
+| Entry | Meaning |
+|---|---|
+| metadata `format` | `ablate-direction-v3` |
+| metadata `config` | one JSON object, as text: the cut's fields below |
+| tensor `direction` | F32 `[1, hidden]` (one row for every layer) or `[num_hidden_layers, hidden]` (one row a layer). `hidden` is the model's hidden size: 5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B |
+| tensor `gate` | F32 `[gate layers, hidden]`: the gate's rows, one unit row a gate layer, used as stored; present exactly when the config has a `gate` |
+
+The config's fields:
 
 | Field | Meaning |
 |---|---|
-| `format` | `ablate-direction-v2` |
-| `direction_dtype` | `float32` |
-| `direction_dim` | the model's hidden size, an integer (5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B) |
-| `direction_layout` | optional: `shared` (one row for every layer, the default) or `per_layer` (`num_hidden_layers` rows) |
-| `direction_file` | the direction file's name, beside `sidecar.json` |
-| `default_alpha` | optional; must be 0: a layer missing from a table is not cut |
-| `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4]. On a layer the model runs more than once (Inkling 2's core, layers 6-17) a value may instead be a list of one alpha a pass, in pass order; a number cuts every pass with it |
+| `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4]; a layer missing from a table is not cut. On a layer the model runs more than once (Inkling 2's core, layers 6-17) a value may instead be a list of one alpha a pass, in pass order; a number cuts every pass with it |
 | `alpha_per_layer` | one table for both lanes, instead of the two |
-| `generation` | required: `generation.source` says what produced the direction; `seed` and `notes` are optional strings. The engine logs them and does not interpret them |
+| `generation` | required: `generation.source` says what produced the direction; `seed` and `notes` are optional strings, `fitted_under` an optional record of the fit's setup. The engine logs `source` and `notes` and does not interpret them |
 | `artifact_id` | optional: the 32-hex-digit id of the artifact the direction was fitted on. A start on another artifact logs a warning (the sidecar loads, as the geometry matches, but was not measured there) |
-| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (the layers whose outputs the gate reads, ascending), `weights` (one a layer), `thresholds` (`{"off": ..., "on": ...}`: thinking off, the template's lowest effort, and every other effort), `direction_file` (one unit float32 row a layer beside `sidecar.json`, used as stored) and `calibration` (how the thresholds were chosen; the startup log names it) |
+| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (the layers whose outputs the gate reads, ascending), `weights` (one a layer), `thresholds` (`{"off": ..., "on": ...}`: thinking off, the template's lowest effort, and every other effort) and `calibration` (how the thresholds were chosen; the startup log names it). Its rows are the tensor `gate` |
+| `gate_fit` | optional, only beside a `gate`: tools/ablate's record of the gate's fit (its calibration scores and inputs). The engine does not read it |
 
-Any other key is refused, so a misspelt table cannot load as a lane left uncut. Rows a cut layer reads must be finite
-with a norm above 0.5 (they are normalized at load); rows of uncut layers may be zero. Refused, naming the cause: a
-missing or unreadable file, an unknown key or format, a wrong dtype or dimension, a non-zero `default_alpha`, a layer
-key outside the model, a non-finite or out-of-range alpha, a list on a layer the model runs once or a list of the wrong
-length, no `direction_file`, a direction file of the wrong size, a degenerate row on a layer cut on any pass, and no
-`generation.source`; for a gate, an unknown key, layers not distinct and ascending or outside the model, not one finite
-weight a layer, a missing or non-finite threshold of either form, no calibration note, and a rows file of the wrong
-size or a row not unit length (within 1e-5). The startup line names the layers each lane cuts, and those whose passes
-differ ("per pass on 8-17").
+Everything is checked at load; anything malformed fails the start, naming the problem, rather than serving uncut. Any
+other metadata key, config key or tensor is refused, so a misspelt table cannot load as a lane left uncut. Rows a cut
+layer reads must be finite with a norm above 0.5 (they are normalized at load); rows of uncut layers may be zero.
+Refused, naming the cause: a missing file or one that is not safetensors, another format, a config that is not a JSON
+object, a tensor that is not F32 or not of a shape above, a layer key outside the model, a non-finite or out-of-range
+alpha, a list on a layer the model runs once or a list of the wrong length, a degenerate row on a layer cut on any
+pass, and no `generation.source`; for a gate, an unknown key, layers not distinct and ascending or outside the model,
+not one finite weight a layer, a missing or non-finite threshold of either form, no calibration note, rows missing or
+not one a gate layer, a row not unit length (within 1e-5), and gate rows or a `gate_fit` without a gate. The startup
+line names the layers each lane cuts, and those whose passes differ ("per pass on 8-17").
+
+A sidecar of the earlier format (a folder's `sidecar.json`, `ablate-direction-v2`, with its direction in a raw
+float32 file beside it) is refused at load, naming its converter: the launcher lists it on its Models page and
+**Convert** writes the one file, with the same values ([launcher](launcher.md)). Saved prefix caches of a server
+started with `--ablate` are not reused under the converted file (the cache's fingerprint names the sidecar file).
+
+Any safetensors reader shows a sidecar's parts: in Python, `safetensors.safe_open(path, "np").metadata()["config"]`
+is the config's text and `get_tensor("direction")` the rows. tools/ablate writes and reads the file with its own
+code, so it needs no package for it.
 
 ## Dynamic ablation
 
-`--dynamic-ablation on` (Inkling 2 and Qwen4-35B-A3B, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
+`--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
 prompt's user messages (its `<|end_message|>`: tool results, an assistant prefill or an answer opener are not the
 user's), the engine reads the gate's score there: over the gate's layers in order, the sum of each layer's weight times
@@ -118,28 +137,58 @@ changes: the request is the stock model's, bit for bit on the reproducible route
 the decision.
 
 ```
-infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/sidecar.json --dynamic-ablation on
+infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
 ```
 
-**Qwen4-35B-A3B** takes the same option and contract, with these differences (design
+**Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** take the same option and contract, with these differences (design
 [§15A](maintainer/qwen4_35b_a3b-design.md#15a-ablation-sidecars-and-dynamic-ablation-d15-r12)):
 
 - A user message ends at the `<|im_end|>` that closes an `<|im_start|>user` message (the segment encoder writes control
-  tokens only from the template: tool results are role `tool`, never read). Gate layer `l` reads row `l` of the 40
-  rows `/v1/score` returns as `hidden_states`: layer `l + 1`'s mixer input (the 2,048-wide vector), and for `l` = 39
-  the last layer's MoE input. The thresholds' forms: reasoning effort `off`, and any other effort.
+  tokens only from the template). Tool results are not read: on Qwen4-35B-A3B they are role `tool`; Flash-Next's
+  template renders them as a user message of `<tool_response>` blocks, and a user message holding that token is not a
+  user turn (the frontend encodes message text without matching added tokens, so only the template writes it). Gate
+  layer `l` reads row `l` of the rows `/v1/score` returns as `hidden_states` (40 of 2,048 on the 35B, 48 of 2,560 on
+  Flash-Next): layer `l + 1`'s mixer input, and for the last row the last layer's MoE input. The thresholds' forms:
+  reasoning effort `off`, and any other effort.
 - The probe reads the turn ends inside whatever prompt call holds them (no call is split for it), and the stream is
   synchronized once after each such call (a prompt call that is not the prompt's last synchronizes anyway), so a stock
   request runs exactly the calls, and on the reproducible route the bits, it runs without the option. On the default
   route its calls are the same too, except that a prompt whose last user message's end lies in a pair call's tail (no
   chat prompt: the opener follows it) runs the two calls apart, and no request with a turn still to read joins a
-  prefill group or a layer walk.
+  prefill group.
+- Flash-Next's layer walk (a long prompt's streamed calls run layer by layer, so its offloaded experts cross the link
+  once per span) keeps walking: the span's calls read their turn ends as they run and the gate decides when the span
+  ends. A cut then also discards the stock work on the span's calls after the deciding turn's (at most one span, 65,536
+  tokens); a span holds at most 64 unread turn ends, so only a prompt with more than that walks other spans than it does without the option.
 - One prompt call reads at most 64 turn ends (a call holding more reads the first 64 and warns once).
-- `/v1/score` is not gated on the 35B (its scoring Engine scores every window on the stock model, and its
-  `ablation_gate` is null). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
+- `/v1/score` is not gated on these models (their scoring Engine scores every window on the stock model, and the
+  response has no `ablation_gate`). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
   `hidden_states` and `apply_chat_template` true): the hidden states at the prompt's last user message's end, where
-  the gate reads (Qwen4-35B-A3B only; `tools/ablate` records its gate there).
-- Not on Qwen3.8-Flash-Next (refused): its template wraps tool results in user messages.
+  the gate reads (the Qwen chat-template models only; `tools/ablate` records their gates there).
+
+**Qwen3.8-27B** (the dense `Qwen3_5ForCausalLM`; not the Qwen3.5 MoE models, not with `--loop-adapter` or `--lossless`)
+takes the option with the Qwen4 models' turns (`<|im_end|>` closing an `<|im_start|>user` message; a user message
+holding `<tool_response>`, the template's tool results, is no turn), thresholds' forms and `/v1/score` readout, with
+these differences:
+
+- Gate layer `l` reads row `l` of `/v1/score`'s `hidden_states` (64 rows of 5,120), the residual after layer `l`; the
+  default layers are 24-56.
+- The probe reads the turn ends inside a prompt pass after its layers and before it reads its final hidden, synchronizing
+  the stream there. A pass holding a turn end still to read runs alone (no prefill group, and no pair window: it stops
+  at its prefix-cache tap), and a pass holding more than 64 ends stops after the 64th (with a warning). A gate reading
+  the last layer (63) has that layer run twice in a pass that probes it: untrimmed over a copy, which the gate reads
+  (`/v1/score`'s rows), and over the last columns only, which the pass goes on from (one more layer: about 1/64 of the
+  pass's layers, not measured). A stock request otherwise runs the passes, and on the reproducible route the bits, it
+  runs without the option.
+- A prefix-cache source never lies past the next turn end still to read, so a stock pass computes that position.
+- A cut does not restart the prompt in place: the pass ends without sampling, the Engine pauses the lane (not counted as
+  a preemption), and its resume binds by the cut's keys (the deepest cut state the cache holds, else the root) and
+  prefills the prompt from there with the cut, as a request the table cut at admission does, publishing the cut's
+  prefix-cache state on the way.
+- With `--lora` the gate reads the adapted model's rows (the cut acts on each write with the adapter's term in it); a gate
+  fitted without the adapter may read them differently.
+- `/v1/score` is not gated, as on the Qwen4 models: its scoring Engine scores every window on the stock model, and the
+  response has no `ablation_gate`.
 
 - The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest
   score of its user turns, against the threshold. An agent's tool turns (requests that end in tool results) take the
@@ -155,8 +204,9 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   2026-11-30, at scores up to 6.4; the user turns those turns followed scored 1.5 to 3.6.)
 - Prompts the gate does not read run stock: raw tokens (no chat template), prompts with no user message, and the
   Engine's idle next-turn history pass.
-  `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the cut, and the
-  response's `ablation_gate` says so); a raw prompt is scored stock.
+  On Inkling 2, `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the
+  cut, and the response's `ablation_gate` says so); a raw prompt is scored stock. On the Qwen models `/v1/score` is not
+  gated (above).
 - Speed: a stock request's prompt calls run the plain kernels; decode runs the cut kernels for every lane (one byte a
   lane says whether its columns are cut, so the captured decode graphs serve both, and a stock column skips the cut
   entirely, keeping the plain kernels' bits). A request waits for one stream synchronization at each of its user turns
@@ -186,8 +236,8 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`, and `/metrics?format=json` marks each
   request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
   the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
-- Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models (Qwen3.8-Flash-Next included).
-- Where the gate comes from: `tools/ablate` writes one into every Inkling 2 and Qwen4-35B-A3B sidecar it exports unless told not to
+- Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
+- Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
   without a gate runs always on only. The gate is not read without `--dynamic-ablation on`.
 
@@ -253,7 +303,8 @@ Under `--dynamic-ablation on` a request can make the decision itself with a top-
 - The decision is the request's: a pause, a resume or a Replay keeps it. A Responses request does not inherit it from
   its `previous_response_id`.
 - `"on"` and `"off"` are refused (`400`, `code: "ablation_unavailable"`, `param: "ablation"`) on a server without
-  `--dynamic-ablation on`, including one that runs `--ablate` on every request. Any other value is refused with
+  `--dynamic-ablation on`, including one that runs `--ablate` on every request, and on Qwen3.8-27B, whose gate does
+  not take them yet. Any other value is refused with
   `invalid_request_error` on `ablation`. `/v1/score` does not take the field.
 
 ## Where it applies
@@ -266,7 +317,8 @@ Under `--dynamic-ablation on` a request can make the decision itself with a top-
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
   in an `infernix-bench` report.
 - Not with `--lossless` (refused).
-- `--dynamic-ablation on` (Inkling 2, Qwen4-35B-A3B): only the requests the sidecar's gate sends to it are cut
+- `--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next): only the requests the sidecar's
+  gate sends to it are cut
   ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,
   so the output is the cut model's. A cut that moves the model's choices lowers the acceptance rate.

@@ -8,6 +8,7 @@
 #include "serve/request.h"
 #include "serve/score.h"
 #include "serve/serve_options.h"
+#include "serve/tool_loop_guard.h"
 
 #include <algorithm>
 #include <chrono>
@@ -146,7 +147,7 @@ request_error_to_api_error(const infernix::RequestError& exception,
 [[nodiscard]] bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine,
                                infernix::AblationRequest requested = infernix::AblationRequest::Auto) noexcept;
 // `ablation` on and off need an Engine that can switch one request's cut (LoadSummary::per_request_ablation:
-// --dynamic-ablation on); elsewhere they are a 400 ablation_unavailable. Auto is always accepted.
+// --dynamic-ablation on, not yet on Qwen3.8-27B); elsewhere they are a 400 ablation_unavailable. Auto is always accepted.
 void require_ablation_available(infernix::AblationRequest requested, bool per_request_ablation);
 
 // The sentence a context-overflow message appends for an aggregate vision overflow
@@ -189,6 +190,8 @@ struct PreparedRequest {
     std::optional<infernix::PromptInput> next_turn;
     // The request's citable sources (documents.h), for the response's cite tags; null without one.
     std::shared_ptr<const CitationRegistry> citations;
+    // The tool loop the cross-turn guard fired on (--tool-loop-guard; tool_loop_guard.h): repeats 0 when it did not.
+    ToolLoop tool_loop;
 };
 
 // The Engine's options for serving with `options`: the one mapping a start (GenerationService) and

@@ -1673,7 +1673,7 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        // Inkling 2's --dynamic-ablation: a cut pass's positions below the prompt frontier the request was admitted at,
+        // --dynamic-ablation (Inkling 2, Qwen3.8-27B): a cut pass's positions below those the request had counted,
         // computed again: the server's prefill work, not the request's computed prompt.
         if constexpr (requires { progress.recut_prompt_tokens; }) {
             cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
@@ -1692,9 +1692,9 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
-        // A Program that rewinds a prompt after the unit (Inkling 2's --dynamic-ablation: a gated prompt prefilled again
-        // with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining work and the
-        // final computed count follow the pass that completes it.
+        // A Program that rewinds a prompt after the unit (--dynamic-ablation on Inkling 2 and the 27B: a gated prompt
+        // prefilled again with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining
+        // work and the final computed count follow the pass that completes it.
         bool rewound = false;
         if constexpr (requires { progress.rewound_prompt_tokens; }) {
             if (progress.rewound_prompt_tokens > request->computed_prompt_tokens ||
@@ -1721,6 +1721,14 @@ private:
         // so one whose sibling passed the target without publishing (a tap skipped for lack of room)
         // stops waiting there too.
         if (progress.capacity_released || progress.snapshot_published || sibling_wait_) { request_admission_check(); }
+        if constexpr (requires { progress.ablation_restart; }) {
+            if (progress.ablation_restart) {
+                if (progress.complete || grouped) {
+                    throw std::logic_error("a prompt the gate cut completed, or ran in a prefill group");
+                }
+                request->ablation_pause_due = true; // paused at the next cycle's boundary (start_ablation_pauses)
+            }
+        }
         if (!progress.complete) { return; }
         if (!request->lane || grouped == progress.pending.has_value()) {
             throw std::logic_error("completed prefill has no lane or pending token");
@@ -1899,8 +1907,10 @@ private:
             const auto control  = std::move(*materializing_);
             const auto& request = control.request;
             if (!progress.published) {
-                complete_detached_cancelled(request);
+                // Cleared first: completing the request publishes the runtime stats, which list materializing_'s
+                // request (moved into `control` above).
                 materializing_.reset();
+                complete_detached_cancelled(request);
                 request_admission_check();
                 return true;
             }
@@ -2027,9 +2037,27 @@ private:
         return false;
     }
 
+    // --dynamic-ablation (Qwen3.8-27B): pauses the lanes whose prompt the gate cut (Request::ablation_pause_due), while
+    // no context transaction is open (else at a later cycle; the Program runs no unit of such a lane meanwhile,
+    // context_blocks). Their resume restarts the prompt with the cut. Returns whether one started.
+    bool start_ablation_pauses() {
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& request = slots_[lane];
+            if (!request || !request->ablation_pause_due || !request->sequence) { continue; }
+            if (request->cancelled.load(std::memory_order_acquire)) { continue; } // its cancellation releases it
+            if (!pause_resident(lane, false)) { return false; } // one context transaction at a time
+            // Paused requests are restored by the service turns (Scheduler::progress_owner), which run only under
+            // pressure: the request takes the turn (or, during another's, waits for the turns to reach it), so its
+            // resume follows without any resource shortage.
+            scheduler_.require_progress(request->id);
+            return true;
+        }
+        return false;
+    }
+
     // A paused request keeps its ledger; its resume binding restores from the deepest cached
-    // state and replays the rest.
-    bool pause_resident(std::uint32_t lane) {
+    // state and replays the rest. `preemption`: a resource-pressure pause (counted); else a model's own restart.
+    bool pause_resident(std::uint32_t lane, bool preemption = true) {
         if (instance_.program->has_context_transaction()) { return false; }
         auto request = slots_[lane];
         ProgramCallScope call(*this);
@@ -2041,8 +2069,12 @@ private:
         if (!request->is_replaying()) { request->resume_phase = request->model_state; }
         request->model_state = EngineRequestState::Pausing;
         request->paused_at   = pause_started;
-        ++request->preemption_count;
-        ++cumulative_stats_.preemptions;
+        // Any pause is a gate-cut lane's restart (its resume binds by the cut's keys).
+        request->ablation_pause_due = false;
+        if (preemption) {
+            ++request->preemption_count;
+            ++cumulative_stats_.preemptions;
+        }
         request->recovery_route = GenerationRecoveryRoute::None;
         observe_scheduling(request, GenerationSchedulingTransition::PauseStarted, pause_started);
         context_owner_ = request;
@@ -3287,6 +3319,7 @@ private:
                 (void)settle_terminal_requests(boundary);
                 cancel_active_requests(snapshot_cancellations(), boundary);
                 raise_device_error_after_release();
+                if (start_ablation_pauses()) { executed |= progress_context_transaction(boundary); }
                 for (auto it = paused_.begin();
                      !instance_.program->has_context_transaction() && it != paused_.end();) {
                     const auto request = *it;

@@ -80,11 +80,12 @@ void walk(std::int32_t lanes, std::uint32_t max_context, std::int32_t capacity, 
     add(b.tokens, L * kB * 4), add(b.probabilities, L * kB * 4), add(b.inv_freq, ik::kDSparkHeadDim / 2 * 4);
 }
 
-// A BF16 or 8-bit (Q8_G32_FP16 RowSplit, converted at load: plan_load's drafter_q8_objects) matrix as one segment of
-// a fused projection.
+// A BF16 or 8-bit (Q8_G32_FP16 RowSplit or q8_tiles16, converted at load: plan_load's drafter_q8_objects) matrix as
+// one segment of a fused projection.
 void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, void* out) {
     const bool bf16 = w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous;
-    const bool q8   = w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit;
+    const bool q8   = w.qtype == QType::Q8_G32_FP16 &&
+                    (w.layout == QuantLayout::RowSplit || w.layout == QuantLayout::Q8Tiles16);
     if (w.qdata == nullptr || !(bf16 || q8) || args.count >= ik::kMaxProjectionSegments) {
         throw std::invalid_argument("inkling2 dspark: a drafter projection is not a resident BF16 or Q8 matrix");
     }
@@ -95,6 +96,7 @@ void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, 
         s.codes     = w.qdata;
         s.q8_scales = static_cast<const std::uint16_t*>(w.scales);
         s.q8_stride = static_cast<std::int32_t>(w.padded_shape[1]);
+        s.q8_tiles  = w.layout == QuantLayout::Q8Tiles16;
     }
     s.rows   = w.n;
     s.input  = input;
@@ -222,6 +224,19 @@ void Drafter::project(ik::ProjectionArgs& args, cudaStream_t stream) const {
     } else {
         ik::projections_mma(args, stream);
     }
+}
+
+std::vector<ik::LaneRing> Drafter::lane_rings() const {
+    std::vector<ik::LaneRing> out;
+    constexpr std::int32_t row = ik::kDSparkHeadDim * 2; // one position's K (V) of one head, bytes
+    for (const int l : {0, 2}) {
+        for (std::uint16_t* cache : {cache_k_[l], cache_v_[l]}) {
+            out.push_back({reinterpret_cast<std::uint8_t*>(cache), lane_words_[l] * 2,
+                           std::int64_t{ik::kDSparkRing} * row, ik::kDSparkKvHeads, ik::kDSparkRing, row});
+        }
+    }
+    out.push_back({reinterpret_cast<std::uint8_t*>(f_ring_), std::int64_t{kFRing} * kH * 2, 0, 1, kFRing, kH * 2});
+    return out;
 }
 
 void Drafter::append(std::int32_t first, std::int32_t count, cudaStream_t stream) {

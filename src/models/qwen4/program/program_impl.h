@@ -20,6 +20,7 @@
 #include "core/vram_budget.h"
 #include "core/weight_view.h"
 #include "models/ablate/gate.h"
+#include "models/ablate/request_gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "models/qwen3_5/program/ngram_tree.h"
@@ -102,44 +103,17 @@ struct ConstraintPlan {
     std::uint64_t serial = 0; // unique per planned request: a lane's uploaded sets name their plan
 };
 
-// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): one user message's end in a prompt (the
-// <|im_end|> closing a <|im_start|>user message), with the decision table's key of the prompt through it.
-struct GateTurn {
-    std::uint32_t position = 0;
-    std::uint64_t key      = 0;
-};
+// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): a user message's end in a prompt.
+using GateTurn = ablate::GateTurn;
 
-// A request's gate (--dynamic-ablation), as planned from the decision table and then carried by its lane and a pause.
-// `turns`: the ends of the prompt's user messages, ascending (none for a prompt the gate never reads: raw tokens, no
-// user message, the Engine's next-turn history pass, which runs stock). A request is cut when the highest of its turns'
-// scores reaches its form's threshold. The table holds, per turn, the highest score of the turns through it: the turns
-// before `first` are known (their highest is `max`); those from `first` on are probed in order by the stock prefill.
-struct AblationGate {
-    enum class State : std::uint8_t { Off, Undecided, Stock, Cut };
-    State state = State::Off; // Off: not gated (the option is off, or the gate does not read this prompt)
-    std::vector<GateTurn> turns;
-    std::size_t first = 0;
-    double max        = -std::numeric_limits<double>::infinity();
-    bool thinking     = true;              // the form whose threshold applies (thinking off, or any other effort)
-    std::optional<std::uint32_t> trigger;  // the first turn at the threshold (none: an entry before it is gone)
-    // The positions the stock pass computed past the reused prefix before the probe cut it, and those the cut pass
-    // computed (AblationGateDecision::stock_prefill_tokens, cut_prefill_tokens).
-    std::uint32_t stock_tokens = 0, cut_tokens = 0;
-    // The cut pass's positions below this one were computed again below the frontier the Engine was told of
-    // (PrefillProgress::recut_prompt_tokens); 0 outside a cut pass that followed a stock one.
-    std::uint32_t recut_below = 0;
-    // The prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the request is cut.
+// A request's gate (models/ablate/request_gate.h), as planned from the decision table and then carried by its lane and a
+// pause, with the prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the
+// request is cut.
+struct AblationGate : ablate::RequestGate {
     std::shared_ptr<const qwen3_5::PreparedPromptData> cut_prompt;
     // The request's `ablation` on or off (ResolvedExecutionOptions::ablation) decided it: Cut or Off from planning, no
     // turn read, the table neither read nor written, and no decision reported (ablation_decision).
     bool forced = false;
-
-    [[nodiscard]] bool cut() const noexcept { return state == State::Cut; }
-    [[nodiscard]] bool undecided() const noexcept { return state == State::Undecided && first < turns.size(); }
-    // The next user message's end the stock pass still probes (a source past it would skip its column).
-    [[nodiscard]] std::optional<std::uint32_t> limit() const noexcept {
-        return undecided() ? std::optional<std::uint32_t>(turns[first].position) : std::nullopt;
-    }
 };
 
 struct BasePlanImpl {
@@ -341,10 +315,15 @@ struct SpecLayout {
 // argmax [N], drafts [N - 1], candidates and FP32 laws [16, N - 1], the extent, round length and anchor, the
 // tree row (ops::SpeculativeTreeRow), then the outputs: licensed tokens [N], count, accepted drafts, accepted
 // path [N] and branch. Everything before `licensed` is uploaded per round, everything from it read back.
+// With DFlash2 trees, the builder's ancestor masks [N], live columns [1] and tree extent [1] (N - 1) follow.
 struct TreeIo {
     std::size_t target = 0, drafts = 0, candidates = 0, q = 0, extents = 0, lengths = 0, anchors = 0, row = 0,
-                licensed = 0, counts = 0, accepted = 0, path = 0, branch = 0, words = 0;
+                licensed = 0, counts = 0, accepted = 0, path = 0, branch = 0, masks = 0, valid = 0, current = 0,
+                words = 0;
 };
+
+// A tree round's paths together verify at most this many columns (verify_paths; DeviceLayout::tree_pages).
+inline constexpr std::int32_t kTreeRoundColumns = 16;
 
 // I32 MTP drafter io: chain ids [B], cells [K, B], per draft step the cells' RoPE positions and
 // pooled-block starts [K][3][B] (axis-major per step), the draft rows' state slots and table rows
@@ -370,11 +349,13 @@ struct MtpIo {
 // verifying fewer drafts than proposed, n-gram rows' one-hot laws); then a prefill call's, forced
 // tokens' or layer walk's context positions [window], its count and its lane. Everything before `ids`
 // is uploaded per proposal.
+// With DFlash2 trees, a one-row proposal's kept lattice follows: its FP32 head scores [16, K] and BF16 selector
+// projection [rank, K] (DFlash2ProposalCall::lattice_scores, lattice_projected).
 struct DFlash2Io {
     std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, ids = 0, positions = 0, drafts = 0, confidence = 0,
                 candidates = 0,
                 q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0, context_count = 0, context_slot = 0,
-                words = 0;
+                lattice_scores = 0, lattice_projected = 0, words = 0;
 };
 
 // Sampled MTP drafts (sampled-mtp-drafts) draw from the draft head's four most probable tokens:
@@ -396,6 +377,14 @@ struct DeviceLayout {
     std::int32_t tree_paths = 0, tree_nodes = 0, io_rows = 0;
     std::uint32_t tree_pages = 0;
     TreeIo tree_io;
+    // The chains' widest round (1 + the most drafts of a copy, MTP or DFlash2 chain), which bounds every chain and
+    // copy; max_width is wider only with DFlash2 trees. Each tree kind's paths and nodes (0 without it; the
+    // tree_ fields above are their maxima): n-gram trees (ProgramOptions::ngram_tree_nodes) and DFlash2 trees
+    // (ProgramOptions::draft_tree_nodes), and the columns a DFlash2 tree round's paths verify together at most
+    // (kTreeRoundColumns on resident experts, kOffloadedTreeColumns on offloaded ones).
+    std::int32_t chain_width = 1;
+    std::int32_t ngram_tree_paths = 0, ngram_tree_nodes = 0, neural_tree_paths = 0, neural_tree_nodes = 0;
+    std::int32_t neural_tree_columns = 0;
     bool mtp = false;
     std::uint32_t kv_pages = 0, kv_layers = 0;
     std::uint64_t record_stride = 0; // the largest expert record
@@ -558,6 +547,7 @@ struct ResumeStateImpl {
     runtime::speculative::DraftCalibration dflash_calibration; // DFlash2: acceptance by selector-probability decile
     std::array<double, 4> ngram_accept{}; // the n-gram copies' acceptance per match-length bucket
     double drafter_tokens = 0.0, drafter_columns = 0.0, tree_gain = 0.0; // copy_choice / tree_score inputs
+    double neural_tree_gain = 0.0; // neural_tree_choice
     std::uint64_t drafter_rounds = 0;
     double copyable_tokens = 0.0, copyable_columns = 0.0;
     std::uint64_t copyable_rounds = 0;
@@ -656,6 +646,8 @@ public:
         double copyable_tokens = 0.0, copyable_columns = 0.0;
         std::uint64_t copyable_rounds = 0;
         double tree_gain = 0.0;
+        // A DFlash2 tree round's tokens over its main chain's (neural_tree_choice).
+        double neural_tree_gain       = 0.0;
         LanePrefix prefix;
         // Prompt seeding (design §19.3.27): of the prompt's prefilled tokens counted, how many
         // routed to each (layer, expert); [layers][experts], allocated on first use.
@@ -719,19 +711,44 @@ public:
         d.dflash2       = config.dflash2.has_value();
         d.dflash_k      = d.dflash2 ? static_cast<std::int32_t>(o.dflash2_draft_tokens) : 0;
         d.dflash2_config = config.dflash2;
-        d.max_width     = 1 + std::max({static_cast<std::int32_t>(o.ngram_draft_tokens), d.mtp_k, d.dflash_k});
+        d.chain_width   = 1 + std::max({static_cast<std::int32_t>(o.ngram_draft_tokens), d.mtp_k, d.dflash_k});
+        d.max_width     = d.chain_width;
         if (o.ngram_tree_nodes != 0 &&
             (o.ngram_draft_tokens == 0 || o.ngram_tree_nodes < 4 || o.ngram_tree_nodes > 32 || o.ngram_tree_paths < 2 ||
              o.ngram_tree_paths > kNgramTreeMaximumPaths)) {
             throw std::invalid_argument("Qwen4: n-gram trees need n-gram copies, 4..32 tokens and 2.." +
                                         std::to_string(kNgramTreeMaximumPaths) + " paths");
         }
+        if (o.draft_tree_nodes != 0 &&
+            (!d.dflash2 || d.dflash_k < 1 || o.draft_tree_nodes < static_cast<std::uint32_t>(d.dflash_k) + 2U ||
+             o.draft_tree_nodes > static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxNodes) || o.draft_tree_paths < 2 ||
+             o.draft_tree_paths > kNgramTreeMaximumPaths)) {
+            throw std::invalid_argument("Qwen4: DFlash2 trees need the DFlash2 drafter, draft tokens + 2..32 tokens "
+                                        "and 2.." + std::to_string(kNgramTreeMaximumPaths) + " paths");
+        }
         // A tree round verifies one row's paths as rows whose columns together fit one row's widest round
-        // (verify_paths), so its records, logits and io need no more columns than a one-row round's.
-        d.tree_paths    = o.ngram_tree_nodes != 0 ? static_cast<std::int32_t>(o.ngram_tree_paths) : 0;
-        d.tree_nodes    = d.tree_paths != 0 ? static_cast<std::int32_t>(std::min<std::uint32_t>(o.ngram_tree_nodes,
-                                                                                               static_cast<std::uint32_t>(d.max_width)))
-                                            : 0;
+        // (verify_paths), so its records, logits and io need no more columns than a one-row round's. N-gram trees
+        // fit the chains' widest round; DFlash2 trees widen it to their paths' columns, at most 16 on resident experts
+        // (a round's positions then span at most two KV pages, tree_pages) and 8 on offloaded ones
+        // (kOffloadedTreeColumns, within the chains' widest), while copies stay at the chains' (chain_width).
+        d.ngram_tree_paths = o.ngram_tree_nodes != 0 ? static_cast<std::int32_t>(o.ngram_tree_paths) : 0;
+        d.ngram_tree_nodes = d.ngram_tree_paths != 0
+                                 ? static_cast<std::int32_t>(std::min<std::uint32_t>(o.ngram_tree_nodes,
+                                                                                     static_cast<std::uint32_t>(d.chain_width)))
+                                 : 0;
+        if (o.draft_tree_nodes != 0) {
+            const auto paths = static_cast<std::int32_t>(o.draft_tree_paths);
+            d.neural_tree_paths   = paths;
+            d.neural_tree_columns = std::min(o.resident_experts ? kTreeRoundColumns : kOffloadedTreeColumns,
+                                             paths * (1 + d.dflash_k));
+            // The most a tree of `paths` leaves holds (the main chain and a full-depth branch for each other leaf),
+            // and what fits the round's columns: R >= 2 rows of W columns hold at most 1 + R (W - 1) tokens.
+            d.neural_tree_nodes = std::min({static_cast<std::int32_t>(o.draft_tree_nodes), 1 + paths * d.dflash_k,
+                                            d.neural_tree_columns - 1, ops::kSpeculativeTreeMaxNodes});
+            d.max_width         = std::max(d.chain_width, d.neural_tree_columns);
+        }
+        d.tree_paths    = std::max(d.ngram_tree_paths, d.neural_tree_paths);
+        d.tree_nodes    = std::max(d.ngram_tree_nodes, d.neural_tree_nodes);
         // A prefill group's chunks take a row each, two a lane in a pair call (ProgramImpl::prefill_joins).
         d.io_rows       = std::max(2 * d.lanes, d.tree_paths);
         d.columns       = std::max(d.chunk, d.lanes * d.max_width);
@@ -904,6 +921,11 @@ public:
             d.tree_io.accepted   = take_tree(1);
             d.tree_io.path       = take_tree(N);
             d.tree_io.branch     = take_tree(1);
+            if (d.neural_tree_paths != 0) {
+                d.tree_io.masks   = take_tree(N);
+                d.tree_io.valid   = take_tree(1);
+                d.tree_io.current = take_tree(1);
+            }
             d.tree_io.words      = take_tree(0);
         }
 
@@ -981,6 +1003,10 @@ public:
             d.dflash_io.context_positions = take(f.window);
             d.dflash_io.context_count     = take(1);
             d.dflash_io.context_slot      = take(1);
+            if (d.neural_tree_paths != 0) {
+                d.dflash_io.lattice_scores    = take(C * K);
+                d.dflash_io.lattice_projected = take((static_cast<std::size_t>(f.selector_rank) * K + 1) / 2);
+            }
             d.dflash_io.words             = take(0);
         }
 
@@ -1070,13 +1096,18 @@ public:
         b.expert_tier_stream_slots = o.prefill_stream && o.expert_cache ? kStreamReadSlots : 0;
         b.expert_frame_bytes   = o.resident_experts ? 0U : d.frame_bytes;
         b.max_frames           = o.resident_experts ? 0U : ExpertResidency::max_frames(expert_layout(c));
-        b.graph_bound          = graph_bound(o.max_concurrency, static_cast<std::uint32_t>(W),
+        // Captured widths are the chains' (chain_width): a tree round's commit is its accepted path's one-row round,
+        // at most the chain's width, and its forward has graphs of its own (tree_graph, counted below).
+        const auto captured    = static_cast<std::uint32_t>(d.chain_width);
+        b.graph_bound          = graph_bound(o.max_concurrency, captured,
                                              static_cast<std::uint32_t>(d.mtp_k), o.sampled_mtp_drafts && d.mtp,
                                              static_cast<std::uint32_t>(d.dflash_k));
         // screened-lm-head's rounds keep their own decode and verification graphs.
-        if (o.screened_lm_head) { b.graph_bound += o.max_concurrency * static_cast<std::uint32_t>(W + 1); }
+        if (o.screened_lm_head) { b.graph_bound += o.max_concurrency * (captured + 1U); }
         // A commit graph per batch size and width of the speculative rounds (commit_verified).
-        if (W > 1) { b.graph_bound += o.max_concurrency * static_cast<std::uint32_t>(W); }
+        if (captured > 1) { b.graph_bound += o.max_concurrency * captured; }
+        // On resident experts a tree option's forwards by shape (tree_graph); offloaded experts run them eagerly.
+        if (d.tree_paths >= 2 && o.resident_experts) { b.graph_bound += tree_shapes(d.tree_paths, d.max_width, o.screened_lm_head); }
         return d;
     }
 
@@ -1233,7 +1264,8 @@ public:
         // The DFlash2 drafter runs between Forward calls, in the same arena.
         if (d.dflash2) {
             bytes = std::max(bytes, execution::DFlash2::workspace_bytes(c, *d.dflash2_config, lanes, d.dflash_k + 1,
-                                                                        dim(d.dflash2_config->window), o.max_context));
+                                                                        dim(d.dflash2_config->window), o.max_context,
+                                                                        d.neural_tree_paths != 0));
         }
         return bytes;
     }
@@ -1297,6 +1329,7 @@ public:
         mtp_k_         = plan_.mtp_k;
         dflash_k_      = plan_.dflash_k;
         max_width_     = plan_.max_width;
+        chain_width_   = plan_.chain_width;
         row_speculation_ = row_rounds(options_, plan_, plan_.lanes);
         columns_       = plan_.columns;
         kv_pages_      = plan_.kv_pages;
@@ -1871,7 +1904,10 @@ public:
                                           .csf           = layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf.host
                                                                                                      : nullptr,
                                           .scales        = layer.moe.bank->scales.data(),
-                                          .ggml          = ggml_format(*layer.moe.bank)});
+                                          .ggml          = ggml_format(*layer.moe.bank),
+                                          .decode_scales = layer.moe.bank->decode_scales.empty()
+                                                               ? nullptr
+                                                               : layer.moe.bank->decode_scales.data()});
             }
             cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
                 std::move(service_layers),
@@ -1889,6 +1925,8 @@ public:
                     .narrow_a16  = cpu_narrow_a16(),
                     .ggml_a8     = cpu_ggml_a8(),
                     .nvfp4_a8    = cpu_narrow_a16() == ops::offloaded_moe::NarrowA16::kA8,
+                    // W4A4 banks' W4A16 decode and verification calls (MoeConfig::a16_decode).
+                    .a16_requests = c_.moe.a16_decode,
                     // The banks' geometry (Flash-Next's, or Qwen4-35B-A3B's with its experts offloaded): the
                     // default, Flash-Next's, made the 35B's smaller records read as an incomplete layer.
                     .shape       = parameters_.layers.front().moe.bank->shape(),
@@ -2386,6 +2424,7 @@ public:
         lane.copyable_columns   = process_copyable_columns_;
         lane.copyable_rounds    = process_copyable_rounds_ > 0 ? 1U : 0U;
         lane.tree_gain          = kTreeGainPrior;
+        lane.neural_tree_gain   = process_neural_tree_gain_;
         if (max_width_ > 1) {
             // The n-gram proposer is built once the prompt's last call is enqueued (build_proposer).
             lane.proposer.reset();
@@ -2393,8 +2432,8 @@ public:
             lane.speculative.backend      = mtp_       ? SpeculativeBackend::Mtp
                                             : dflash2_ ? SpeculativeBackend::DFlash2
                                                        : SpeculativeBackend::None;
-            lane.speculative.draft_window = static_cast<std::uint32_t>(max_width_ - 1);
-            lane.speculative.accepted_per_position.assign(static_cast<std::size_t>(max_width_ - 1), 0);
+            lane.speculative.draft_window = static_cast<std::uint32_t>(chain_width_ - 1);
+            lane.speculative.accepted_per_position.assign(static_cast<std::size_t>(chain_width_ - 1), 0);
         }
         lane.sampling       = q.sampling;
         lane.readout        = b.readout_tokens;
@@ -2466,6 +2505,7 @@ public:
         r.copyable_columns        = lane.copyable_columns;
         r.copyable_rounds         = lane.copyable_rounds;
         r.tree_gain               = lane.tree_gain;
+        r.neural_tree_gain        = lane.neural_tree_gain;
         r.constraint_trace        = lane.constraint_trace;
         r.cache_at_admission      = lane.cache_at_admission;
         r.cpu_served_at_admission = lane.cpu_served_at_admission;
@@ -2495,6 +2535,7 @@ public:
         lane.copyable_columns        = r.copyable_columns;
         lane.copyable_rounds         = r.copyable_rounds;
         lane.tree_gain               = r.tree_gain;
+        lane.neural_tree_gain        = r.neural_tree_gain;
         lane.constraint_trace        = r.constraint_trace;
         lane.cache_at_admission      = r.cache_at_admission;
         lane.cpu_served_at_admission = r.cpu_served_at_admission;
@@ -3316,7 +3357,7 @@ public:
             const std::uint32_t remaining =
                 static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
             if (remaining < 2) { continue; }
-            auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(max_width_ - 1), remaining - 1U);
+            auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(chain_width_ - 1), remaining - 1U);
             if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(pair_k)); }
             if (drafter_live(lane) && wanted[b] > 0) {
                 extents[b] = static_cast<std::int32_t>(std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(wanted[b])));
@@ -3432,10 +3473,21 @@ public:
         // N-gram trees: a one-row copy round whose sources continue differently verifies their tree when it beats
         // the copy by expected tokens per measured round time (never a grammar's or a constraint's row: their
         // masks follow one chain).
-        if (width > 1 && batch == 1 && from_ngram_[0] && plan_.tree_paths > 1 &&
+        if (width > 1 && batch == 1 && from_ngram_[0] && plan_.ngram_tree_paths > 1 &&
             (grammar_ == nullptr || !grammar_->constrained(0)) && lanes_[lanes[0]].constraint == nullptr) {
             const qwen3_5::detail::NgramTree tree = ngram_tree_for(lanes[0], budgets[0]);
-            if (tree.tree()) { return verify_paths(sequences, lanes[0], positions[0], tree, start); }
+            if (tree.tree()) { return verify_paths(sequences, lanes[0], positions[0], tree, start, false); }
+        }
+        // DFlash2 trees: a one-row DFlash2 round verifies its drafter's tree over the chain it would verify (its
+        // drafts after the cut, so the budget's and the calibrated length's bounds hold) when the tree beats the
+        // chain by expected tokens per measured round time (never a grammar's or a constraint's row).
+        if (width > 1 && batch == 1 && dflash_round_ && !from_ngram_[0] && plan_.neural_tree_paths > 1 &&
+            (grammar_ == nullptr || !grammar_->constrained(0)) && lanes_[lanes[0]].constraint == nullptr) {
+            const NeuralTreeShape shape = neural_tree_choice(lanes_[lanes[0]], extents[0]);
+            if (shape.paths > 1) {
+                const qwen3_5::detail::NgramTree tree = dflash2_tree(lanes[0], extents[0], shape);
+                if (tree.tree()) { return verify_paths(sequences, lanes[0], positions[0], tree, start, true); }
+            }
         }
         // The round's kind and columns, whose cycle the next one-row round measures (copy_choice).
         if (batch == 1) {
@@ -4107,6 +4159,7 @@ private:
         if (residency_->elastic()) {
             control_.emplace(demand, ExpertResidency::kChunkBytes, now.local_usage, residency_->pool_bytes(),
                              options_.vram_grow_delay_seconds);
+            control_->set_frame_sizing([this](std::uint32_t frames) { return residency_->bytes_for_frames(frames); });
         }
         frames_now_     = residency_->frames();
         pool_now_       = residency_->pool_bytes();
@@ -4406,7 +4459,7 @@ private:
     [[nodiscard]] bool mult_miss_plan() {
         if (!mult_miss_plan_) {
             const auto& bank = *parameters_.layers.front().moe.bank;
-            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank();
+            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank() && !c_.moe.a16_decode;
             if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
                 if (*value == "off" || *value == "0") {
                     mult_miss_plan_ = false;
@@ -4430,7 +4483,7 @@ private:
         const double link_factor = temporary_switches::number(
             "INFERNIX_TMP_MULT_LINK_FACTOR", runtime::expert_offload::mult_link_factor(link_bytes_per_second_), 0.1, 20.0);
         auto calibrated = runtime::expert_offload::calibrate_mult_cost_params(
-            record_bytes, link_bytes_per_second_, link_factor, cpu_expert_rate(), cpu_column_rate(),
+            record_bytes, link_bytes_per_second_, link_factor, cpu_decode_expert_rate(), cpu_decode_column_rate(),
             static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
         // Misses outside pinned RAM (tier mode) keep the divisor plan's cap, for which the tier's ring is sized; the
         // CPU reads them through the tier (HostExpertTier::demand).
@@ -4853,10 +4906,12 @@ public:
         }
         if (!control_) { return; }
         const std::lock_guard<std::mutex> lock(vram_mutex_);
-        const auto d = control_->decide(monitor_->latest(), pool_now_, frames_now_, vram_seconds(), idle);
-        if (d.frames == frames_now_) { return; }
+        const VramSnapshot reading = monitor_->latest();
+        const auto d               = control_->decide(reading, pool_now_, frames_now_, vram_seconds(), idle);
+        if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
         const std::uint32_t before = frames_now_;
         const auto resized         = residency_->resize(d.frames, device_.stream, *vram_, growth_limit());
+        if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
         frames_now_                = resized.frames;
         pool_now_                  = residency_->pool_bytes();
         const VramSnapshot after   = monitor_->refresh();
@@ -6096,7 +6151,8 @@ private:
     // (testing::WideScope::planned) while the loans keep their sizes.
     [[nodiscard]] std::size_t drafter_bytes() const {
         return dflash2_ ? execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
-                                                              dim(plan_.dflash2_config->window), options_.max_context)
+                                                              dim(plan_.dflash2_config->window), options_.max_context,
+                                                              plan_.neural_tree_paths != 0)
                         : 0;
     }
     // A chunk-major call (run()): its MTP chunk's cells, the logits of its last column, and the copy-ahead's guess
@@ -6282,6 +6338,31 @@ private:
         const execution::ForwardVerify view = verify_view(batch, W);
         forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
     }
+    DecodeGraph& tree_graph(std::int32_t paths, std::int32_t W, bool screened) {
+        return (screened ? screened_tree_graphs_ : tree_graphs_)[static_cast<std::size_t>(paths - 1) * max_width_ + (W - 1)];
+    }
+    // A tree round's forward (verify_paths): its paths as rows of W columns over the lane's slot. The records view
+    // holds the R rows of W columns a layer within the one-row round's storage (promote_path_row re-lays the
+    // accepted one).
+    void tree_graph_body(std::int32_t paths, std::int32_t W, bool screened) {
+        const execution::NgramRowGate gate = row_gate();
+        execution::ForwardVerify view;
+        view.gdn        = records_.narrowed(W, paths);
+        view.ple_inputs = Tensor(ple_records_.p, DType::BF16, {width_, W, paths});
+        view.qsa_keys   = Tensor(qsa_records_.p, DType::BF16, {di_, W, paths, dim(c_.attention_layers)});
+        forward_call(paths, W, paths * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
+    }
+    // The tree shapes a round may take (verify_paths): paths 2..tree_paths, each W columns with paths x W within
+    // the widest one-row round.
+    [[nodiscard]] static std::uint32_t tree_shapes(std::int32_t tree_paths, std::int32_t max_width, bool screened) {
+        std::uint32_t n = 0;
+        for (std::int32_t R = 2; R <= tree_paths; ++R) {
+            for (std::int32_t W = 2; R * W <= max_width; ++W) {
+                n += screened && R * W <= ops::kScreenedHeadMaxColumns ? 2U : 1U;
+            }
+        }
+        return n;
+    }
     DecodeGraph& commit_graph(std::int32_t batch, std::int32_t W) {
         return commit_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
     }
@@ -6386,6 +6467,7 @@ private:
             ++graph_set_.captured;
         } else {
             graph.executable.launch(s);
+            round_captured_ = true; // the cycle that holds it is not a round's (observe_round)
             if (graph_set_.at_startup) {
                 diagnostic("CUDA graph " + graph_label(graph) +
                                " captured at its first use: the startup capture did not "
@@ -6416,7 +6498,9 @@ private:
         std::ptrdiff_t stride  = 1;
         if (at < 0) { at = route_trace_index(screened_graphs_, &graph); }
         if (at < 0 && ((at = route_trace_index(verify_graphs_, &graph)) >= 0 ||
-                       (at = route_trace_index(screened_verify_graphs_, &graph)) >= 0)) {
+                       (at = route_trace_index(screened_verify_graphs_, &graph)) >= 0 ||
+                       (at = route_trace_index(tree_graphs_, &graph)) >= 0 ||
+                       (at = route_trace_index(screened_tree_graphs_, &graph)) >= 0)) {
             family = RouteTraceGraph::Verify;
             stride = max_width_;
         } else if (at < 0 && ((at = route_trace_index(mtp_draft_graphs_, &graph)) >= 0 ||
@@ -6579,6 +6663,10 @@ private:
         verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
         commit_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
         if (screened_head_) { screened_verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_); }
+        if (plan_.tree_paths >= 2 && options_.resident_experts) {
+            tree_graphs_.resize(static_cast<std::size_t>(plan_.tree_paths) * max_width_);
+            if (screened_head_) { screened_tree_graphs_.resize(tree_graphs_.size()); }
+        }
         const std::size_t cells = static_cast<std::size_t>(lanes) * max_width_;
         spec_layout_ = plan_.spec;
         allocate(spec_device_, 4ULL * spec_layout_.words, allocated);
@@ -7181,19 +7269,25 @@ private:
     // At a decode round's start: the previous round's cycle when both are one-row MTP rounds (an
     // n-gram round's width does not follow its drafter steps: not sampled).
     void observe_round(Clock::time_point start, std::int32_t batch) {
+        // A cycle that captured a CUDA graph (prepare_graph: a shape's first use, such as an n-gram copy's width past
+        // the drafter's, capture_graph_set) holds its capture and instantiation, so it samples none of the estimates
+        // below. A mean seeded by it stayed high: on Qwen4-35B-A3B Dense8 (2026-12-09, copy-heavy prompts) 16-column
+        // copy rounds measured 9.8 ms after a first cycle of about 18.5 ms, but their EWMA read 13.9 ms after 8 cycles,
+        // so the policy kept 7-draft copies and lost rounds to the drafter.
+        const bool captured = std::exchange(round_captured_, false);
         // The previous one-row round's cycle by its kind and columns (copy_choice).
-        if (last_kind_ != CycleKind::None && batch == 1) {
+        if (!captured && last_kind_ != CycleKind::None && batch == 1) {
             record_cycle(last_kind_, last_columns_, std::chrono::duration<double>(start - last_round_start_).count());
         }
         // The previous rows round's cycle (rows_cost) when this round has as many rows: a drafted width, or a plain
         // round that proposed nothing.
-        if (rows_last_ >= 2 && batch == rows_last_ && (rows_last_width_ > 1 || !rows_last_drafted_)) {
+        if (!captured && rows_last_ >= 2 && batch == rows_last_ && (rows_last_width_ > 1 || !rows_last_drafted_)) {
             record_rows_cycle(rows_last_, rows_last_width_, std::chrono::duration<double>(start - last_round_start_).count());
         }
         rows_last_ = 0;
         last_kind_    = CycleKind::None;
         last_columns_ = 0;
-        if (last_round_steps_ >= 0 && batch == 1) {
+        if (!captured && last_round_steps_ >= 0 && batch == 1) {
             const double seconds = std::chrono::duration<double>(start - last_round_start_).count();
             RoundCostFit& f      = round_cost_;
             const double k       = last_round_steps_;
@@ -7217,20 +7311,31 @@ private:
     // not hold past the narrow expert kernels: on FP4-Local (2026-11-07) an 8-column DFlash2 round took about
     // 30 ms and a 16-column copy round about 81 ms, where the model charged 51 ms, so 15-draft copies were
     // taken that lost to DFlash2's rounds (+25 % decode time on copy-heavy prompts).
-    enum class CycleKind : std::uint8_t { Plain = 0, Drafter = 1, Copy = 2, Tree = 3, None = 4 };
+    enum class CycleKind : std::uint8_t { Plain = 0, Drafter = 1, Copy = 2, Tree = 3, NeuralTree = 4, None = 5 };
     static constexpr std::size_t kCycleColumns       = 33;
     static constexpr double kTimeWeight              = 0.1;
     static constexpr std::uint32_t kTimeSamples      = 3;
     static constexpr double kFirstCycleSeconds       = 0.5; // before any measurement, a longer cycle is a gap
-    static constexpr double kTreeRoundSurcharge      = 0.2; // a tree round's eager verify, page copies and gather
+    static constexpr double kTreeRoundSurcharge      = 0.2; // a tree round's verify, page copies and gather
     static constexpr double kTreeGainPrior           = 1.1; // a tree's tokens over its main chain's, before rounds
+    // While the estimates decline DFlash2 trees, a probe verifies one anyway, so the gain and the tree rounds'
+    // cycles stay current: the first after kNeuralTreeProbeInterval offers (one-row rounds that could form a tree,
+    // counted over every request), each later one twice as many offers after the last, up to kNeuralTreeProbeLimit;
+    // a tree the estimates take starts them over. Measured (2026-12-08, Qwen4-35B Dense8, copy-heavy prompts, greedy):
+    // a probe every 32nd offer verified 24 trees in 948 rounds, each about 11 ms over a chain round's 5.9 ms with
+    // 3 side wins in all, decode +3.2 %.
+    static constexpr std::uint64_t kNeuralTreeProbeInterval = 32;
+    static constexpr std::uint64_t kNeuralTreeProbeLimit    = 1024;
+    std::uint64_t neural_tree_offers_ = 0, neural_tree_next_probe_ = kNeuralTreeProbeInterval,
+                  neural_tree_probe_gap_ = kNeuralTreeProbeInterval;
     struct CycleTimes {
         std::array<double, kCycleColumns> seconds{};
         std::array<std::uint32_t, kCycleColumns> samples{};
     };
-    std::array<CycleTimes, 5> cycle_times_{};
+    std::array<CycleTimes, 6> cycle_times_{};
     CycleKind last_kind_       = CycleKind::None; // the round's kind and columns, when it is a one-row round
     std::int32_t last_columns_ = 0;
+    bool round_captured_       = false; // a graph was captured since the last round's start (observe_round)
     std::uint64_t copy_policy_rounds_ = 0;
     // Every lane's drafter rounds, and those with a copy available (a new request's starting point, copy_choice).
     double process_drafter_tokens_ = 0.0, process_drafter_columns_ = 0.0;
@@ -7254,6 +7359,7 @@ private:
     [[nodiscard]] static std::array<CycleKind, 4> cycle_stand_ins(CycleKind kind) noexcept {
         switch (kind) {
         case CycleKind::Tree: return {CycleKind::Copy, CycleKind::Drafter, CycleKind::Plain, CycleKind::None};
+        case CycleKind::NeuralTree: return {CycleKind::Drafter, CycleKind::Tree, CycleKind::Copy, CycleKind::Plain};
         case CycleKind::Copy: return {CycleKind::Drafter, CycleKind::Tree, CycleKind::Plain, CycleKind::None};
         case CycleKind::Drafter: return {CycleKind::Copy, CycleKind::Plain, CycleKind::Tree, CycleKind::None};
         default: return {CycleKind::Drafter, CycleKind::Copy, CycleKind::Tree, CycleKind::None};
@@ -7266,7 +7372,7 @@ private:
     // kTreeRoundSurcharge.
     [[nodiscard]] double cycle_seconds(CycleKind kind, std::int32_t columns) const noexcept {
         columns = std::clamp<std::int32_t>(columns, 1, static_cast<std::int32_t>(kCycleColumns) - 1);
-        const double surcharge = kind == CycleKind::Tree ? 1.0 + kTreeRoundSurcharge : 1.0;
+        const double surcharge = kind == CycleKind::Tree || kind == CycleKind::NeuralTree ? 1.0 + kTreeRoundSurcharge : 1.0;
         if (cycle_measured(kind, columns)) { return cycle_at(kind, columns); }
         const auto nearest = [&](CycleKind k, std::int32_t& below, std::int32_t& above) {
             below = above = 0;
@@ -7366,7 +7472,7 @@ private:
         // The tree real test's coverage (ngram_tree_testing.h): every copy longer than the drafter's drafts, to a
         // two-path tree's depth, so a divergence falls inside some round's tree.
         if (testing::ngram_policy_override()) {
-            const auto depth = static_cast<std::size_t>(std::max(1, max_width_ / 2 - 1));
+            const auto depth = static_cast<std::size_t>(std::max(1, chain_width_ / 2 - 1));
             return available > static_cast<std::size_t>(drafter_extent)
                        ? static_cast<std::int32_t>(std::min(available, depth))
                        : 0;
@@ -7381,7 +7487,7 @@ private:
                 tokens  = copyable ? lane.copyable_tokens : lane.drafter_tokens;
                 columns = std::clamp<std::int32_t>(
                     static_cast<std::int32_t>(std::lround(copyable ? lane.copyable_columns : lane.drafter_columns)), 1,
-                    max_width_);
+                    chain_width_);
             } else {
                 double reach = 1.0;
                 tokens       = 1.0;
@@ -7396,7 +7502,7 @@ private:
         const double p = lane.ngram_accept[static_cast<std::size_t>(bucket)];
         double best      = 0.0;
         std::int32_t pick = 0;
-        const auto most  = static_cast<std::int32_t>(std::min<std::size_t>(available, static_cast<std::size_t>(max_width_ - 1)));
+        const auto most  = static_cast<std::int32_t>(std::min<std::size_t>(available, static_cast<std::size_t>(chain_width_ - 1)));
         for (std::int32_t e = 1; e <= most; ++e) {
             const double score = copy_tokens(p, e) / cycle_seconds(CycleKind::Copy, 1 + e);
             if (score > best) {
@@ -7420,6 +7526,44 @@ private:
         const double p = bucket >= 0 ? lane.ngram_accept[static_cast<std::size_t>(bucket)] : 0.0;
         return lane.tree_gain * copy_tokens(p, tree.row.main_depth) / cycle_seconds(CycleKind::Tree, tree.row.paths * W);
     }
+
+    // A one-row DFlash2 round's tree over the `extent` drafts its chain would verify: its paths (at most the plan's,
+    // and paths x (extent + 1) columns within a DFlash2 tree round's, DeviceLayout::neural_tree_columns: on offloaded
+    // experts only chains of at most 3 drafts leave room for a second path) and columns (at most the plan's, and what
+    // that many leaves hold: the main chain and a full-depth branch each). Taken when the lane's learned gain (a tree's tokens
+    // over its main chain's) times the chain's estimated cycle beats the tree's estimated cycle by kCopyMargin, both
+    // measured as one-row rounds of their kind and columns; and on a probe (kNeuralTreeProbeInterval). The chain's
+    // own drafts and confidences are the only inputs, so the tree's shape never depends on a side column's draw.
+    // {0, 0}: the chain.
+    struct NeuralTreeShape {
+        std::int32_t paths = 0, nodes = 0;
+    };
+    NeuralTreeShape neural_tree_choice(Lane& lane, std::int32_t extent) {
+        if (extent < 1) { return {}; }
+        const std::int32_t W     = extent + 1;
+        const std::int32_t paths = std::min(plan_.neural_tree_paths, plan_.neural_tree_columns / W);
+        if (paths < 2) { return {}; }
+        const std::int32_t nodes = std::min(plan_.neural_tree_nodes, 1 + paths * extent);
+        if (nodes < extent + 2) { return {}; }
+        const NeuralTreeShape shape{paths, nodes};
+        if (const testing::NeuralTreePolicy policy = testing::neural_tree_policy(); policy != testing::NeuralTreePolicy::Cost) {
+            return policy == testing::NeuralTreePolicy::Always ? shape : NeuralTreeShape{};
+        }
+        const std::uint64_t offer = ++neural_tree_offers_;
+        const double chain        = 1.0 / cycle_seconds(CycleKind::Drafter, W);
+        const double tree         = lane.neural_tree_gain / cycle_seconds(CycleKind::NeuralTree, paths * W);
+        if (tree > chain * (1.0 + kCopyMargin)) {
+            neural_tree_probe_gap_  = kNeuralTreeProbeInterval;
+            neural_tree_next_probe_ = offer + kNeuralTreeProbeInterval;
+            return shape;
+        }
+        if (offer < neural_tree_next_probe_) { return {}; }
+        neural_tree_probe_gap_  = std::min(2 * neural_tree_probe_gap_, kNeuralTreeProbeLimit);
+        neural_tree_next_probe_ = offer + neural_tree_probe_gap_;
+        return shape;
+    }
+    // The process's learned DFlash2 tree gain: each request's first estimate.
+    double process_neural_tree_gain_ = kTreeGainPrior;
 
     // Two-row rounds (design 19.3.5): the K in [0, kPairMaxDrafts] that maximizes both rows' expected
     // tokens per round time, where a round of K drafts per row costs 1 + kPairWidthCost * K plain
@@ -7994,6 +8138,10 @@ private:
     // i9-13900K at 6 workers on NVFP4 records).
     double cpu_expert_rate_ = 0.0; // 0 until measured
     double cpu_column_rate_ = 0.0;
+    // Decode and verification misses' own rates where their arithmetic differs from prompt calls'
+    // (split_cpu_rate_classes); 0 until measured, then cpu_decode_*_rate() reads them.
+    double cpu_decode_expert_rate_ = 0.0;
+    double cpu_decode_column_rate_ = 0.0;
     // What an EngineHost's pool files this artifact's records and measurements under: "qwen4_exp:" and the artifact
     // id in hex. The prefix keeps the family's name before the rename to `qwen4`: it is part of the key saved in the
     // `.cpu-rates` file beside the expert state, which a changed prefix would no longer match.
@@ -8008,13 +8156,30 @@ private:
     }
     // One reading (nullopt without expert records in RAM), and the readings until they settle
     // (runtime/expert_offload/placement.h settle_cpu_rates) with their report.
-    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride);
+    // `decode_class`: decode and verification calls' arithmetic where it differs from prompt calls' (else theirs).
+    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride,
+                                                                                        bool decode_class);
+    [[nodiscard]] runtime::expert_offload::SettledCpuRates settle_cpu_rates_for(std::uint64_t record_stride,
+                                                                                bool decode_class);
     void measure_cpu_rate_settled(std::uint64_t record_stride);
+    // Whether decode and verification calls' CPU-served misses take another arithmetic than prompt calls': a W4A4
+    // bank's W4A16 decode (MoeConfig::a16_decode), or 8-bit expert routes in prompt calls alone
+    // (ForwardFastPaths::a8_experts_prompts_only). Each class then has its own rates.
+    [[nodiscard]] bool split_cpu_rate_classes() const noexcept {
+        return c_.moe.a16_decode || options_.fast_paths.a8_experts_prompts_only;
+    }
+    // Prompt calls' rates (the prefill CPU split), and the decode miss split's.
     [[nodiscard]] double cpu_expert_rate() const noexcept {
         return cpu_expert_rate_ > 0.0 ? cpu_expert_rate_ : options_.cpu_split_expert_rate;
     }
     [[nodiscard]] double cpu_column_rate() const noexcept {
         return cpu_column_rate_ > 0.0 ? cpu_column_rate_ : options_.cpu_split_column_rate;
+    }
+    [[nodiscard]] double cpu_decode_expert_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_expert_rate_ > 0.0 ? cpu_decode_expert_rate_ : cpu_expert_rate();
+    }
+    [[nodiscard]] double cpu_decode_column_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_column_rate_ > 0.0 ? cpu_decode_column_rate_ : cpu_column_rate();
     }
 
     // The share of a decode call's misses the PCIe stage keeps, misses / d, from C t (C experts per
@@ -8044,11 +8209,12 @@ private:
         const auto& switches = temporary_switches::offload();
         const auto& bank     = *parameters_.layers.front().moe.bank;
         const auto record    = static_cast<double>(bank.planes.record_stride);
-        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor &&
-            bank.activation == ops::offloaded_moe::ExpertActivation::kA16 && bank.planes.gate_up_format == QType::NVFP4_MUL) {
-            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_expert_rate(), record);
+        const bool a16_decode = bank.activation == ops::offloaded_moe::ExpertActivation::kA16 || c_.moe.a16_decode;
+        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor && a16_decode &&
+            bank.planes.gate_up_format == QType::NVFP4_MUL) {
+            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_decode_expert_rate(), record);
         }
-        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_expert_rate(), record);
+        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_decode_expert_rate(), record);
     }
 
     // The link's share in 256ths of the host-memory misses of decode calls of at least `from` columns, and `from`
@@ -8124,7 +8290,7 @@ private:
         if (options_.cpu_pcie_divisor > 0) { return options_.cpu_pcie_divisor; }
         const double record_seconds =
             static_cast<double>(parameters_.layers.front().moe.bank->planes.record_stride) / link_bytes_per_second_;
-        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_expert_rate() * record_seconds)));
+        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_decode_expert_rate() * record_seconds)));
     }
 
     // Without speculation, a GGUF import's one-column calls (plain decode) take the round's divisor
@@ -8307,6 +8473,8 @@ private:
     [[nodiscard]] static bool ablation_source_allowed(const AblationGate& g, std::uint32_t frontier) noexcept;
     // Whether the lane's pending user messages' ends lie in positions [begin, end).
     [[nodiscard]] static bool ablation_pending_in(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
+    // How many of the lane's pending user messages' ends lie in positions [begin, end).
+    [[nodiscard]] static std::size_t ablation_pending_count(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
     // Arms the probe of the lane's pending user messages' ends in the call over positions [begin, begin + width)
     // (gate_probe_columns_); returns how many. ablation_arm then sets them on the call's batch.
     std::size_t ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width);
@@ -8317,6 +8485,9 @@ private:
     // After the armed call: synchronizes the stream, reads each probed turn's score into the table and decides the
     // lane (Cut once a score reaches the threshold, Stock once its last turn is read). Returns whether it was cut.
     bool ablation_decide(Lane& lane, std::uint32_t index);
+    // ablation_decide's reading: the scores of the next `n` unread user messages' ends, whose rows stand in gate_probe_
+    // (the stream is not yet synchronized). Returns whether the lane was cut.
+    bool ablation_read(Lane& lane, std::size_t n);
     // A request its probe cut, in place: its stock pass's pins and pages go (its blocks and snapshots stay the cache's:
     // the stock model's state), its keys become the cut's, its state the deepest cut state the prefix cache holds for
     // the prompt (or a root start) with its lane's byte on, and it prefills its prompt again from there. Returns the
@@ -8598,7 +8769,15 @@ private:
         std::vector<Tap> taps; // per chunk
         // The lane's DFlash2 frontier its taps capture (the ring the span copies holds its positions before it).
         std::uint32_t dflash_frontier = 0;
+        // --dynamic-ablation's probe (walk_probe_plan): per chunk, the columns of the lane's unread user messages' ends
+        // it holds, where its rows start in gate_probe_ (as columns), and the layers' capture counts.
+        std::vector<std::vector<std::int32_t>> probe_columns;
+        std::vector<std::size_t> probe_first;
+        std::vector<std::vector<std::uint8_t>> probe_rows;
+        std::size_t probes = 0; // the span's probe columns
     } walk_;
+    // walk_begin: the span's chunks' probe columns (LayerWalk::probe_columns); walk_step reads them once the span ends.
+    void walk_probe_plan(const Lane& lane);
     PinnedHostBuffer walk_host_{1}; // every chunk's io image, uploaded once per span
     // The next span's n-gram rows, read into walk_host_'s chunk slots while the current span's steps
     // run on the device (prefill_walk.cpp): chunk k is call first_call + k, its rows stand at slot k's
@@ -8820,6 +8999,9 @@ private:
     bool screened_head_ = false;
     std::array<DecodeGraph, kMaximumConcurrency> screened_graphs_;
     std::vector<DecodeGraph> screened_verify_graphs_;
+    // A tree round's forward by paths and width ((paths - 1) * max_width_ + width - 1; paths 1 unused), and the
+    // screened ones: on resident experts with a tree option only (empty otherwise: tree rounds run eagerly).
+    std::vector<DecodeGraph> tree_graphs_, screened_tree_graphs_;
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.
@@ -8977,8 +9159,14 @@ private:
     // A tree round of lane `index` at `position`: each root-to-leaf path a verification row over the lane's state
     // (side rows writing copy-on-write pages), tree acceptance over the gathered columns, then the accepted path's
     // row as row 0 of a one-row round of the round's width (promote_path_row), committed by commit_verified.
+    // A one-row DFlash2 round's tree (ops::candidate_selector_tree over the proposal's kept lattice, its first
+    // `extent` positions) into the tree io, with its row and drafts on the host (dflash2_program.cpp).
+    [[nodiscard]] qwen3_5::detail::NgramTree dflash2_tree(std::uint32_t index, std::int32_t extent, NeuralTreeShape shape);
     PendingBatch verify_paths(std::span<const SequenceHandle> sequences, std::uint32_t index, std::int32_t position,
-                              const qwen3_5::detail::NgramTree& tree, Clock::time_point start);
+                              const qwen3_5::detail::NgramTree& tree, Clock::time_point start, bool neural);
+    // A tree round's pending batch: the accepted path's one-row round of width W (R rows verified), L tokens.
+    PendingBatch finish_paths(std::span<const SequenceHandle> sequences, Lane& lane, std::int32_t R, std::int32_t W,
+                              std::int32_t L, std::span<const std::uint32_t> path_lanes, Clock::time_point start);
     // Row `row` of a `rows`-row verification of width W as row 0 of a one-row round: its GDN, PLE and QSA records
     // and the drafter's inputs (QSA records re-laid for one row even when row is 0).
     void promote_path_row(std::int32_t row, std::int32_t rows, std::int32_t W);
@@ -9110,10 +9298,23 @@ private:
         }();
         return columns;
     }
-    // The most rows a rows round takes: resident experts rows_max_columns() / 2 (one draft a row at most beyond),
-    // offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many rows keeps the fork route.
+    // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto: rounds of up to six
+    // rows, one draft a row past rows_max_columns() / 2 (the offloaded experts' form), each row count's drafting gated
+    // by its measured cycles (rows_propose: a row count with no prior measures its plain cycle first). Rounds of seven
+    // and eight rows decode plain: drafting them lost on Dense8 even with the gate (2026-12-08, against rounds of at
+    // most four rows, sampled: 0.977 of the speed at seven lanes, 0.938 at eight; six rows 0.999 and 0.998 there,
+    // 1.029 at five lanes). A fixed --draft-tokens, and mtp-rows (its rounds past four rows not measured there), keep
+    // rows_max_columns() / 2.
+    static constexpr std::int32_t kRowsResidentMaxRows = 6;
+    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto,
+    // else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many
+    // rows keeps the fork route.
     static std::int32_t rows_max_rows(const ProgramOptions& o, const DeviceLayout& d) noexcept {
-        if (o.resident_experts) { return rows_max_columns() / 2; }
+        if (o.resident_experts) {
+            // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
+            return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
+                                                              : rows_max_columns() / 2;
+        }
         return std::max(rows_max_columns() / 2,
                         d.fork_columns >= rows_columns(kRowsRowLimit) ? kRowsRowLimit : kRowsOffloadedMaxRows);
     }
@@ -9144,6 +9345,8 @@ private:
         std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
         double gain        = 0.0;                                   // the best drafting width's expected speed-up
         std::uint64_t rounds = 0, gated = 0, plain = 0;            // drafted rounds; gated ones; plain rounds by the gate
+        std::uint64_t gain_rounds = 0;                             // drafted rounds in `gain` (restarts: rows_cost)
+        std::uint64_t measures = 0;                                // proposing rounds while the plain cycle is unmeasured
         std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};  // the widths chosen since the last report
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
@@ -9177,12 +9380,27 @@ private:
         mean = n == 0 ? seconds : n < kTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
                                                    : (1.0 - kTimeWeight) * mean + kTimeWeight * seconds;
         n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+        // A resident row count without a prior priced its rounds on the column guess until its plain cycle was
+        // measured: its speed-up average restarts there, so the gate reads measured costs only. Offloaded experts keep
+        // the gate they were measured with (2026-12-05/06).
+        if (options_.resident_experts && width == 1 && n == kTimeSamples && !rows_prior(rows)) { c.gain_rounds = 0; }
     }
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, the measured table).
+    static bool rows_prior(std::int32_t rows) noexcept { return kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0; }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
-    // kRowsProbe-th round.
+    // kRowsProbe-th round. With resident experts a row count with no prior (five and six rows) leaves every
+    // kRowsProbe-th round plain until its plain cycle has kTimeSamples: a plain cycle is measured only on a round that
+    // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
+    // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
+    // plain, 2026-12-08). Offloaded experts keep the gate they were measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows) {
         RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
+            c.samples[1] < kTimeSamples && c.rounds > 0 && ++c.measures % kRowsProbe == 0) {
+            ++c.plain;
+            return false;
+        }
         if (!options_.auto_draft_length || c.rounds < kRowsGateRounds || c.gain >= kRowsGainFloor) { return true; }
         if (++c.gated % kRowsProbe == 0) { return true; }
         ++c.plain;
@@ -9243,9 +9461,10 @@ private:
         if (most >= 1) {
             const double gain = best_drafting / static_cast<double>(rows);
             // The mean of the first 1 / kRowsGainWeight drafted rounds, then the slow average.
-            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
-            c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.gain_rounds + 1));
+            c.gain              = c.gain_rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
         }
+        ++c.gain_rounds;
         if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         ++c.widths[static_cast<std::size_t>(1 + best)];
         if (c.rounds % kRowsReport == 0) { report_rows(rows); }
@@ -9329,6 +9548,7 @@ private:
 
     // Speculative verification (max_width_ > 1).
     std::int32_t max_width_   = 1;
+    std::int32_t chain_width_ = 1; // DeviceLayout::chain_width: every chain's and copy's widest round
     std::int32_t round_width_ = 1;
     std::size_t proposer_tokens_ = 0;
     DeviceBuffer records_backing_, ple_records_, qsa_records_, spec_device_;

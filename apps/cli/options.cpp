@@ -445,10 +445,11 @@ std::string usage_text(const char* argv0) {
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
            "                           (the 27Bs) and Inkling 2; --lossless computes it as PEFT\n"
            "                           does (docs/lora.md)\n"
-           "  --ablate FILE            apply an ablation sidecar at runtime: its sidecar.json,\n"
-           "                           the direction file beside it; every model; refused\n"
-           "                           with --lossless (docs/ablate.md)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; gated): the prompt runs\n"
+           "  --ablate FILE            apply an ablation sidecar at runtime: its .safetensors\n"
+           "                           file; every model; refused with --lossless\n"
+           "                           (docs/ablate.md)\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
+           "                           Qwen3.8-Flash-Next; gated): the prompt runs\n"
            "                           on the stock model unless the gate, read at the end of one\n"
            "                           of its user messages, sends it to the cut; off (default):\n"
            "                           --ablate cuts every request (docs/ablate.md)\n"
@@ -467,7 +468,11 @@ std::string usage_text(const char* argv0) {
            "                           support keep single drafts (with a warning).\n"
            "                           N: a fixed tree of N tokens, draft tokens + 2 to 32 (a\n"
            "                           single draft is draft tokens + 1; 16 suits\n"
-           "                           --draft-tokens 7). Seeded runs repeat exactly only with N\n"
+           "                           --draft-tokens 7). Seeded runs repeat exactly only with N.\n"
+           "                           Flash-Next, Qwen4-35B-A3B and Inkling 2: one-request\n"
+           "                           rounds only (auto: the most the branches hold; Inkling 2\n"
+           "                           16); measured no faster than single drafts on\n"
+           "                           Qwen4-35B-A3B and Inkling 2\n"
            "  --draft-tree-paths N     most branches per tree (2-8, default 8)\n"
            "  --ngram-tree-nodes N     with --ngram-draft-tokens: where copy sources continue\n"
            "                           differently, verify them as one tree of N tokens\n"
@@ -542,6 +547,7 @@ Options parse_options(int argc, char** argv) {
 
         if (arg == "--prompt") {
             options.prompt = value(arg);
+            if (options.prompt.empty()) { throw std::invalid_argument("--prompt is empty"); }
         } else if (arg == "--chat-template") {
             options.chat_template_path = value(arg);
         } else if (arg == "--lora") {
@@ -669,7 +675,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--draft-tree-paths") {
             options.speculative.draft_tree_paths = parse_u32(value(arg), "draft-tree-paths");
         } else if (arg == "--ngram-tree-nodes") {
-            options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes");
+            options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes", true);
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--raw-output") {

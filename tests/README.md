@@ -170,6 +170,10 @@ conversation stays cut from the first user turn that fires, with the decision ta
 weighted sums of the recorded hidden states; `/v1/score` windows follow the same rule, and the turn scores survive a
 restart through the prefix cache file.
 `infernix_inkling2_engine_vision_real_test` also checks that the table tells two pictures with the same text apart.
+`infernix_qwen3_5_dynamic_ablation_real_test` (the dense 27B, `INFERNIX_TEST_ARTIFACT`, the reproducible route, with
+its `mtp` and `dflash2` entries) checks the same contract there: a cut ends the probing pass, pauses the lane without a
+preemption and resumes it by the cut's keys (from the root for a prompt cut in its first pass, from another request's
+cut snapshot over a shared system prefix), and the request keeps the always-on sidecar's bits.
 `infernix_qwen4_ablate_real_test` (Flash-Next, the reproducible route) checks that a negligible cut keeps the
 plain run's bits on every cut path, that cuts of the last layer's lanes and of layer 0's move the first-token
 readouts, that a strong cut's decode agrees with its own prefill, and that a cut prompt reads the same bits at two
@@ -542,8 +546,11 @@ The resume entries (`infernix_qwen3_5_resume_cold_real_test` and
 drafter, then compare the continuation resumed from the prefix cache with a cold run: on the
 reproducible route the tokens and the teacher-forced log-probabilities of the 16 tokens past the
 decoded text are bit-identical; on the default route, which resumes from the decode-computed
-endpoint, the mean log-probability difference stays within max(0.5, 4 x) (Qwen3.5) or max(0.1, 4 x)
-(Qwen4) that of a resume from a prefill-made state. A stale state measured 3.99; the NVFP4 27B's
+endpoint, Qwen3.5's mean log-probability difference stays within max(0.5, 4 x) that of a resume from a
+prefill-made state, and Qwen4's resumed continuation is no less accurate than the cold one: against the lossless
+route (the exact model, one scoring call over the same tokens), its mean |error| is within max(1.5 x, 0.05) of the
+cold one's, both printed. Comparing resumed with cold directly measured the route's own distance from the exact model
+on Flash-Next NVIDIA Dense8 (0.173 apart, 0.105 and 0.165 from exact; model-quality.md, 2026-12-09). A stale state measured 3.99; the NVFP4 27B's
 decode-computed states differ from prefill-made ones by up to 0.185 over ten texts, since its prompt path
 takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4 DFlash2 entry
 runs only with `INFERNIX_QWEN4_DFLASH2`, and reports a skip without it: each Flash-Next test with a DFlash2 case
@@ -729,6 +736,26 @@ least 0.75 of a prefill's, and DFlash2 accepts more than DSpark on a code and a 
 acceptance at a fixed 7 drafts. `INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY` and `_ORACLE_ONLY` run one half. With
 `INFERNIX_INKLING2_DRAFTER=dflash2` the prefix-cache, preemption, constrained-engine and adapter real tests draft with
 that companion instead of DSpark.
+`infernix_inkling2_ngram_copies_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`, optional `INFERNIX_INKLING2_DFLASH2`)
+checks n-gram copies (`--ngram-draft-tokens 15`): on a passage repeated greedily and sampled, a renamed function under
+the reasoning ban and the passage as a JSON string under a schema, every configuration must give an Engine without
+speculation's tokens. Sections (`INFERNIX_NGRAM_COPIES_SECTIONS`, default all): `policy` (copies alone with graphs and
+eager, beside DSpark and DFlash2), `forced` (`testing::set_copy_everything`: every round with a match copies up to 15
+drafts and every third copy of 8 or more has a first draft the target rejects; the JSON case must copy), `storage`
+(forced copies beside DSpark under every `--kv-dtype` and the int8 and bf16p windows, each against its own plain
+tokens), `c2` (two requests at once, by the policy and forced, against their solo tokens), `trees` (n-gram and
+DFlash2 trees of 16 columns and 3 paths, `testing::set_tree_policy`: every tree that forms with copies by their policy
+and forced, alone with graphs and eager and beside each drafter, DFlash2 trees alone and with n-gram trees, then the
+cost policy; ~2.4K-token prompts at 8192 context, past every ring; two requests at once; forced trees under
+`--kv-dtype` int8, fp8, nvfp4 and k8v4, int8 windows and the reproducible route against each start's plain tokens,
+with the two-versions prompt added; a forced arm must have had a side path win, an incremental shadow sync and two
+whole ones; bf16p storage, `--max-concurrency 8` and DSpark trees must be refused)
+and `probe`
+(`testing::set_tree_probe`: how often another copy source, or one of DFlash2's alternates, held the target's token
+where a round was rejected, by depth; with `INFERNIX_NGRAM_COPIES_PROBE_PROMPTS`, `;`-separated raw prompt files
+ended by `<<<END>>>` lines such as tree-verification.md's two-versions and single-source workloads, continued for
+`INFERNIX_NGRAM_COPIES_PROBE_TOKENS`, default 400). Every configuration runs to its end and the test lists its
+mismatches; it prints each section's seconds and the one-row round times the copy choice measured.
 `infernix_inkling2_options_test` (CPU only) passes every launch option Inkling 2 refuses through infernix-serve's parser,
 `normalize_inkling2_options` and `serve::refuse_unsupported_options` (each must be refused by its flag), and the
 configurations its callers start with (the server's and the launcher's defaults, tools/ablate's engines,
@@ -738,7 +765,9 @@ the generation options it leaves unused.
 pool of one 4,096-token context (two 1,500-token prompts with 900-token greedy replies, plain, under DSpark and with
 INT8 KV; three sampled requests under DSpark; two with a presence penalty; the cache off, where a resume replays its
 ledger, plain, under DSpark with INT8 KV and under `--a8-activations`; a 2,600-token prompt prefilled in 512-token chunks
-beside a reply; two 12,000-token prompts with 6,000-token replies in a 32,768-token pool, DSpark and INT8 KV): there must
+beside a reply; two 12,000-token prompts with 6,000-token replies in a 32,768-token pool, DSpark and INT8 KV; n-gram
+copies with `--ngram-tree-nodes 16`, every tree taken and side paths forced to win, alone and under the drafter with INT8
+KV and the cache off, where the pressured Engine must run tree rounds a side path wins): there must
 be preemptions, and each request's tokens must equal its tokens alone in an Engine whose pool holds every lane. It
 reports the snapshot restores, replays, replayed tokens and time paused, and checks that the owner's launcher configuration of
 2026-11-25 (240,000 tokens, four lanes, INT8 KV, vision offloaded, the embedding on the host, DSpark with
@@ -963,4 +992,32 @@ the cost policy rarely verifies a tree on an offloaded artifact, and checks the 
 against the lossless route instead: each arm's
 stream scored on its own prefix, the tree arm may have at most two more tokens than the chain arm
 whose regret exceeds 1 nat, and none above 5 nats (FP4-Local's fast route flips near-ties of up to
-2.2 nats between verification widths, beyond the 1.5-nat bound).
+2.2 nats between verification widths, beyond the 1.5-nat bound). With `INFERNIX_QWEN4_DFLASH2` it also runs DFlash2
+trees (`--draft-tree-nodes`, path rows) without copies against DFlash2 chains under the same criteria: a fixed block of
+`INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7, two paths of 8, with the experts in VRAM; 3 with offloaded experts) and `--draft-tokens auto` (up
+to three paths), each verifying every eligible tree (`testing::set_neural_tree_policy`); trees enabled but never chosen
+must give the chain arm's streams token for token; and a seeded sampled tree arm (temperature 0.8) must verify trees and
+accept side branches, its mean regret reported beside a sampled chain arm's. An offloaded artifact (Flash-Next) verifies
+at most 8 columns in a tree round and the Engine refuses a fixed block past 3 beside `--draft-tree-nodes` there, so the
+test takes 3 drafts (two paths of 4) on it; `INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` runs the DFlash2 tree sections alone.
+`INFERNIX_QWEN4_TREE_CHECK=1` (resident experts) runs the path-row check
+instead (`testing::set_path_row_check`): every tree round first verifies each path as a one-row call of its W
+columns and again padded to the tree call's R x W columns. Each tree row must equal its path's padded call bit for
+bit, a side row's columns shared with row 0 must equal row 0's, and a greedy row's emitted tokens must be the greedy
+walk of the call's own logits. It reports how far the W-column calls differ (the fast route's verification
+arithmetic depends on a call's column count: on the Qwen4-35B Dense8 most columns move by more than a logit and a
+few near-ties flip), the promoted records (GDN, QSA, PLE, drafter inputs) against the accepted path's W-column call,
+and the first difference of each stream from its chain arm with the tree rounds near it (n-gram trees; DFlash2 trees
+at one and four lanes, and with `--draft-tokens auto`); `INFERNIX_QWEN4_TREE_CHECK=auto` runs that arm alone. `INFERNIX_QWEN4_TREE_COSTS=1` (resident experts, a quiet GPU) times a 7-draft DFlash2 chain
+arm against arms verifying every eligible tree with their shapes' CUDA Graphs and launched eagerly
+(`testing::set_tree_capture`), two repetitions in rotating order, and reports decode time per round and tokens per
+second; the captured and eager tree arms must give the same tokens.
+
+`infernix_qwen4_thinking_budget_real_test` (`INFERNIX_QWEN4_ARTIFACT`; `INFERNIX_QWEN4_DFLASH2=bundled` for its
+DFlash2 arms) runs greedy thinking turns under budgets of 1 to 39 tokens on the Qwen4-35B-A3B: plain decoding with
+Qwen's early-close guidance, plain with a `--thinking-budget-message`, MTP and DFlash2 at one and several lanes, and
+DFlash2 trees verifying every eligible tree. In every request the control (the guidance or the message, closed by
+the template's tight `</think>`) must follow exactly `budget` model tokens of thinking, and no close may follow in
+the answer. The one-lane drafted arms must give the message arm's tokens; the others report their first difference
+from it. The tree arm's thinking-only requests ask for the least a budget allows (the budget, the control and one
+model token), so their tree rounds must run inside the thinking itself.

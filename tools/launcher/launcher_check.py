@@ -44,6 +44,14 @@ import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 
+
+def sidecar_config(path: Path) -> dict:
+    """An ablation sidecar's config: the JSON object its safetensors header's metadata holds (docs/ablate.md)."""
+    data = path.read_bytes()
+    header = json.loads(data[8:8 + int.from_bytes(data[:8], "little")])
+    return json.loads(header["__metadata__"]["config"])
+
+
 WINDOWS = os.name == "nt"
 results: list[tuple[str, bool, str]] = []
 skipped: list[tuple[str, str]] = []
@@ -549,7 +557,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         else:
             skip("a LoRA adapter's VRAM is a part of the plan and of what it plans", no_lora)
         # So is an ablation sidecar's direction (a dense 27B's 20 KiB), alone and beside a LoRA adapter's factors.
-        sidecar = scratch("ablate-") / "sidecar.json"
+        sidecar = scratch("ablate-") / "cut.safetensors"
         sidecar.write_text("{}", encoding="utf-8")
         status_cut, cut = call(port, "POST", f"{cfg}/plan",
                                {"args": fast + ["--max-context", "65536", "--ablate", str(sidecar)]})
@@ -604,7 +612,8 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             alone = [(extra, want) for extra, want in alone if extra[0] != "--ngram-native-sessions"]
             skip("the preview names --ngram-native-sessions alone", f"{model['family']} does not take it")
         if "--dynamic-ablation" in model["option_support"]["unsupported"]:
-            # A model without the refusal gate (all but Inkling 2 and Qwen4-35B-A3B) leaves the option out.
+            # A model without the refusal gate (all but Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next) leaves the
+            # option out.
             left_out = warned(["--dynamic-ablation", "on"])
             check("the preview leaves --dynamic-ablation out where the gate does not run",
                   any("does not take these options" in w and "--dynamic-ablation" in w for w in left_out),
@@ -912,15 +921,15 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         # sidecar, the mode and which requests ran cut. The stand-in's gate cuts a prompt that says "fake-cut" (a
         # stock pass past the cache, then a cut pass from the root); Usage counts the server's prefilled tokens.
         name = "an ablation sidecar's gate on the dashboard"
-        # The gate runs on Inkling 2 and Qwen4-35B-A3B only (the launcher leaves --dynamic-ablation out elsewhere): the
-        # configured model when it takes it, else the first library model that does.
+        # The gate runs on Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next only (the launcher leaves --dynamic-ablation
+        # out elsewhere): the configured model when it takes it, else the first library model that does.
         library_models = call(port, "GET", "/launcher/api/library")[1].get("models", [])
         gate_model = next((m for m in [model] + library_models if m["family"] != "unknown"
                            and "--dynamic-ablation" not in m["option_support"]["unsupported"]), None)
         if gate_model is None:
-            skip(name, "no model in --models takes --dynamic-ablation (Inkling 2, Qwen4-35B-A3B)")
+            skip(name, "no model in --models takes --dynamic-ablation (Inkling 2, Qwen4-35B-A3B, Qwen3.8-Flash-Next)")
         else:
-            sidecar = scratch("gate-") / "sidecar.json"
+            sidecar = scratch("gate-") / "gated.safetensors"
             sidecar.write_text("{}", encoding="utf-8")
             gate_fast = list(gate_model["config"]["default_args"]) + ["--fake-load-ms", "500"]
             status, gated = call(port, "POST", f"/launcher/api/models/{gate_model['key']}/configs",
@@ -1388,7 +1397,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               status == 400 and "the stub refuses it" in json.dumps(body) and instance(port)["state"] == "ready",
               f"{status} {body}")
     with section("ablation: a run makes a sidecar"):
-        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.5"}, ("--ablate", str(data / "old" / "sidecar.json")))
+        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.5"}, ("--ablate", str(data / "old.safetensors")))
         status, body = start("stub-cut", 20)
         check("ablation: the run starts", status == 200, f"{status} {body}")
         running = wait_job({"running"}, 30, trials=2)
@@ -1416,7 +1425,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               exported.is_file(), str(done and {k: done[k] for k in ("state", "message", "exported")}))
         check("ablation: the tool's engines are gone", not list((run_dir / "engines").glob("*.json")))
         check("ablation: the GPU is free again", not instance(port)["ablation_holds_gpu"])
-        sidecar = json.loads(exported.read_text(encoding="utf-8"))
+        sidecar = sidecar_config(exported)
         check("ablation: the prompt set's licences reach the sidecar's source",
               sidecar["generation"]["source"] == "stub prompts (MIT; CC BY-NC 4.0)", str(sidecar["generation"]))
         library = wait_for(lambda: (lambda l: l if any(c["name"] == "stub-cut" for c in l.get("sidecars", [])) else None)(
@@ -1471,8 +1480,8 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               ((done or {}).get("progress") or {}).get("gate", {}).get("state") == "included",
               f"{invocations[0]} | {invocations[-1]}")
         check("ablation: the kept trial is exported as a sidecar of its own",
-              exported == data / "ablation" / "sidecars" / name / "sidecar.json" and exported.is_file() and
-              json.loads(exported.read_text(encoding="utf-8"))["generation"]["notes"] == f"stub trial {other}",
+              exported == data / "ablation" / "sidecars" / f"{name}.safetensors" and exported.is_file() and
+              sidecar_config(exported)["generation"]["notes"] == f"stub trial {other}",
               str(exported))
         check("ablation: choose's engines are gone and the GPU free",
               not list((run_dir / "engines").glob("*.json")) and not instance(port)["ablation_holds_gpu"])

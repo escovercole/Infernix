@@ -132,6 +132,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
+    ServeOptionArity{"--tool-loop-guard"},
     ServeOptionArity{"--end-in-thinking"},
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
@@ -460,6 +461,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             ends the reply as length, conclude closes the\n"
            "                             thinking with the thinking-budget message and lets\n"
            "                             the model answer\n"
+           "  --tool-loop-guard MODE     off (default) or on: when a conversation ends in\n"
+           "                             the same tool call and result (or a cycle of up\n"
+           "                             to 4) 3, 6 or 12 times in a row, then every 24\n"
+           "                             more, the reply gets a note on the latest tool\n"
+           "                             result, thinking on (unless the request chose)\n"
+           "                             and a presence penalty of at least 1.5\n"
            "  --end-in-thinking MODE     refuse (default) or allow: whether a reply may end,\n"
            "                             or with tools open a call, while its thinking is\n"
            "                             open (refuse: the end-of-turn tokens and <tool_call>\n"
@@ -523,13 +530,15 @@ std::string serve_usage_text(const char* argv0) {
            "  --context-cost-presets F   runtime context-cost preset file (overrides\n"
            "                             matching compiled-in values)\n"
            "  --ablate FILE              runtime ablation sidecar\n"
-           "                             (docs/ablate.md): a sidecar.json\n"
-           "                             naming a direction file and per-layer alpha tables;\n"
+           "                             (docs/ablate.md): one .safetensors\n"
+           "                             file of a direction and per-layer alpha tables;\n"
            "                             each cut layer removes the direction's component from\n"
            "                             its attention and/or MLP residual writes. Absent:\n"
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; --ablate, gated): each\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
+           "                             Qwen3.8-Flash-Next;\n"
+           "                             --ablate, gated): each\n"
            "                             request runs on the stock model unless the gate, read\n"
            "                             at the end of one of its user messages, sends it to\n"
            "                             the cut (it then prefills again with the cut, and the\n"
@@ -748,16 +757,30 @@ std::string serve_usage_text(const char* argv0) {
            "                             requests, e.g. 16,12,12,0 = 16 for one request, 12\n"
            "                             for two or three, single drafts from four; sizes are\n"
            "                             draft tokens + 2 to 32, 0 = single draft (draft\n"
-           "                             tokens + 1)\n"
-           "  --draft-tree-paths N       most branches per tree, 2-8 (default 8)\n"
-           "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off);\n"
+           "                             tokens + 1). Qwen3.8-Flash-Next and Qwen4-35B-A3B:\n"
+           "                             one size for one-request rounds (auto: as many as\n"
+           "                             the branches hold; not with --reproducible), one row\n"
+           "                             per branch within 16 tokens with the experts in VRAM\n"
+           "                             and 8 offloaded (a second branch only beside a chain\n"
+           "                             of 3 drafts or fewer: a fixed --draft-tokens above\n"
+           "                             3 refuses a size), used only where measured\n"
+           "                             faster. Inkling 2: one size for one-request rounds\n"
+           "                             (auto: 16), each branch on a lane of its own past\n"
+           "                             --max-concurrency (7 or less); tokens identical to\n"
+           "                             plain decoding. Measured no faster than chains on\n"
+           "                             Qwen4-35B-A3B and Inkling 2 (off by default)\n"
+           "  --draft-tree-paths N       most branches per tree, 2-8 (default 8; Flash-Next,\n"
+           "                             Qwen4-35B-A3B and Inkling 2: at most 3)\n"
+           "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off;\n"
+           "                             Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2: 1-15);\n"
            "                             auto: the configuration's measured window and minimum\n"
            "                             match (Qwen3.8-27B / Qwen3.6-35B-A3B)\n"
            "  --ngram-min-match N        minimum ngram match length, 4-64\n"
            "  --ngram-tree-nodes N       where ngram copy sources continue differently, verify\n"
            "                             them as one tree of N tokens, 4-32 (Qwen3.8-Flash-Next:\n"
-           "                             one row per path, at most 3); same output\n"
-           "                             distribution (default 0 = off)\n"
+           "                             one row per path, at most 3; Inkling 2: one row per\n"
+           "                             path, each on a lane of its own, at most 3); same\n"
+           "                             output distribution (default 0 = off)\n"
            "  --ngram-archive-mib N      MiB of retained source archive for ngram proposals\n"
            "  --ngram-session-mib N      MiB session-scoped ngram source budget (default 128);\n"
            "                             used only with --ngram-archive-mib\n"
@@ -1012,6 +1035,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--loop-prompt-split") {
             options.loop_prompt_split = true;
+            continue;
+        }
+        if (arg == "--tool-loop-guard") {
+            const std::string mode = require_value("--tool-loop-guard");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--tool-loop-guard must be on or off"); }
+            options.tool_loop_guard = mode == "on";
             continue;
         }
         if (arg == "--prefill-groups") {

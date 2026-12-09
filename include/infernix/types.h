@@ -799,7 +799,7 @@ struct EngineOptions {
     std::filesystem::path chat_template_path;
     // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;
-    // Ablation sidecar, every model (docs/ablate.md): a sidecar.json naming a direction file and
+    // Ablation sidecar, every model (docs/ablate.md): one .safetensors file of a direction and its
     // per-layer alpha tables. Empty (no --ablate): nothing loads, nothing hooks, behavior
     // byte-identical to the standard engine.
     std::filesystem::path ablate_sidecar_path;
@@ -2263,16 +2263,18 @@ struct ScoreOptions {
     // route.
     bool prompt_hidden_states = false;
     // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
-    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. Qwen4-35B-A3B only
-    // (tools/ablate's gate recordings); a prompt without a user message is refused.
+    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. The Qwen chat-template
+    // models only (Qwen3.8, Qwen4-35B-A3B, Qwen3.8-Flash-Next; tools/ablate's gate recordings); a prompt without a user
+    // message is refused.
     bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
     bool argmax_only = false;
     // The prompt part (tokens before first_target) is a chat template's rendering (/v1/score's apply_chat_template):
-    // under --dynamic-ablation on its gate reads the end of each of its user messages and decides whether the window is
-    // scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt is scored on the stock model.
+    // under --dynamic-ablation on Inkling 2's gate reads the end of each of its user messages and decides whether the
+    // window is scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt, and every prompt on the Qwen
+    // models (whose scoring Engines run no gate), is scored on the stock model.
     // `prompt_thinking`: the rendering's thinking switch (the gate's threshold for that form).
     bool prompt_templated = false;
     bool prompt_thinking  = false;
@@ -2860,7 +2862,7 @@ struct LoadSummary {
     // EngineOptions::loop_adapter_path: the loop adapter applied, as "<directory>: <passes, layers, ranks>"; empty
     // without one.
     std::string loop_adapter;
-    // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar.json>: <format, direction, lanes cut,
+    // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar file>: <format, direction, lanes cut,
     // provenance>" (the startup log's line); empty without one.
     std::string ablate_sidecar;
     // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.

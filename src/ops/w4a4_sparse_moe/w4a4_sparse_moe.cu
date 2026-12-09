@@ -340,8 +340,7 @@ __global__ void __launch_bounds__(kRouteThreads) route_kernel(const std::uint16_
                                                               float route_scale, Workspace ws, std::int32_t* record,
                                                               int per_cta) {
     __shared__ std::int32_t cursor[256];
-    __shared__ float keys[kRouteWarps][256];
-    __shared__ float sel[kRouteWarps][kTopK];
+    __shared__ std::int32_t routed[kRouteNarrowCalls * kTopK]; // the last CTA's slots for its dispatch (narrow calls)
     __shared__ int last;
     const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32;
     const int row = static_cast<int>(blockIdx.x) * kRouteWarps + warp;
@@ -384,12 +383,14 @@ __global__ void __launch_bounds__(kRouteThreads) route_kernel(const std::uint16_
     __syncthreads();
     if (last == 0) { return; }
     __threadfence();
+    // A narrow call's slots also kept in shared memory: its dispatch reads them there, not back through L2.
+    const bool kept = columns <= kRouteNarrowCalls;
     for (int t = warp; t < columns; t += kRouteWarps) {
-        detail::select_column(ws.logits + static_cast<std::size_t>(t) * experts, bias, experts, route_scale, keys[warp],
-                              sel[warp], lane, ws.routed + t * kTopK, ws.gamma + t * kTopK);
+        detail::select_column(ws.logits + static_cast<std::size_t>(t) * experts, bias, experts, route_scale, lane,
+                              ws.routed + t * kTopK, ws.gamma + t * kTopK, kept ? routed + t * kTopK : nullptr);
     }
     __syncthreads();
-    dispatch_block(ws.routed, columns, experts, ws, cursor);
+    dispatch_block(kept ? routed : ws.routed, columns, experts, ws, cursor);
     if (tid == 0) { *ws.route_done = 0U; }
     if (record != nullptr && tid < kTopK) { // the last column's experts: a later call's prefetch hint (relaxed)
         asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" ::"l"(record + tid), "r"(ws.routed[(columns - 1) * kTopK + tid])
@@ -1258,8 +1259,8 @@ Workspace carve_workspace(void* base, std::int32_t experts, std::int32_t interme
 void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t* router, const float* bias,
                std::int32_t experts, std::int32_t hidden, float route_scale, const Workspace& workspace,
                cudaStream_t stream, std::int32_t* record) {
-    if (hidden != Inkling::kHidden || experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
-        throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, at most 256 experts, 1..capacity columns");
+    if (hidden != Inkling::kHidden || experts < kTopK || experts > 256 || columns <= 0 || columns > workspace.capacity) {
+        throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, kTopK..256 experts, 1..capacity columns");
     }
     const int per_cta = route_columns(columns);
     const dim3 grid((experts + kRouteWarps - 1) / kRouteWarps, (columns + per_cta - 1) / per_cta);
@@ -1273,21 +1274,19 @@ namespace {
 __global__ void __launch_bounds__(kRouteThreads) select_kernel(const float* __restrict__ logits, int columns,
                                                                const float* __restrict__ bias, int experts,
                                                                float route_scale, Workspace ws) {
-    __shared__ float keys[kRouteWarps][256];
-    __shared__ float sel[kRouteWarps][kTopK];
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
     pdl::wait_for_dependencies();
     const int t = static_cast<int>(blockIdx.x) * kRouteWarps + warp;
     if (t >= columns) { return; }
-    detail::select_column(logits + static_cast<std::size_t>(t) * experts, bias, experts, route_scale, keys[warp],
-                          sel[warp], lane, ws.routed + t * kTopK, ws.gamma + t * kTopK);
+    detail::select_column(logits + static_cast<std::size_t>(t) * experts, bias, experts, route_scale, lane,
+                          ws.routed + t * kTopK, ws.gamma + t * kTopK);
 }
 } // namespace
 
 void moe_select(const float* logits, std::int32_t columns, const float* bias, std::int32_t experts, float route_scale,
                 const Workspace& workspace, cudaStream_t stream) {
-    if (experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
-        throw std::invalid_argument("w4a4_sparse_moe select: at most 256 experts, 1..capacity columns");
+    if (experts < kTopK || experts > 256 || columns <= 0 || columns > workspace.capacity) {
+        throw std::invalid_argument("w4a4_sparse_moe select: kTopK..256 experts, 1..capacity columns");
     }
     const dim3 grid((columns + kRouteWarps - 1) / kRouteWarps);
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, {grid, dim3(kRouteThreads), 0, stream}, select_kernel,

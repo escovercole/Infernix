@@ -6,6 +6,7 @@
 #include "core/host_memory.h"
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
+#include "core/temporary_switches.h"
 
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
@@ -239,6 +240,26 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     });
 }
 
+// Why DFlash2 trees (--draft-tree-nodes) cannot run on this start, or nullptr. A tree round is chosen from measured
+// round times, so the reproducible route, whose output may not depend on them, verifies chains; side rows write
+// their KV into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
+// storage's per-row flags do not follow.
+const char* dflash2_tree_obstacle(const EngineOptions& options) {
+    if (options.purpose != EnginePurpose::Generation) { return "causal scoring runs no speculation"; }
+    if (options.speculative.backend != SpeculativeBackend::DFlash2) {
+        return "trees verify DFlash2's drafts only (--spec dflash2); MTP's drafts and plain decoding verify chains";
+    }
+    if (options.lossless) { return "the lossless route verifies no trees"; }
+    if (!options.fast_paths) {
+        return "a tree round is chosen from measured round times, and the reproducible route verifies chains";
+    }
+    if (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
+        options.kv_cache == KvCacheStorage::Bf16Packed) {
+        return "trees need a KV storage without per-lane windows or packed rows (bf16, int8, fp8, nvfp4 or k8v4)";
+    }
+    return nullptr;
+}
+
 void validate(const EngineOptions& options, const std::string& label) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
         throw std::invalid_argument(label + " serves generation and causal scoring");
@@ -253,11 +274,31 @@ void validate(const EngineOptions& options, const std::string& label) {
         (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
         throw std::invalid_argument(label + " DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
     }
-    if (options.speculative.draft_tree_auto ||
-        std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
-                    [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument(label + " verifies neural drafts as chains: --draft-tree-nodes is not "
-                                    "supported (--ngram-tree-nodes verifies n-gram copies as trees)");
+    // DFlash2 trees (docs/maintainer/tree-verification.md, "Qwen4 DFlash2 trees"): a one-row DFlash2 round may
+    // verify its drafter's tree as path rows (the n-gram trees' verification below, with the same storages); the
+    // first --draft-tree-nodes entry sizes them and rounds of several rows verify chains. Where they cannot run a
+    // table is refused here; --draft-tree-nodes auto verifies chains there instead (construct_qwen4).
+    if (std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
+                    [](std::uint32_t n) { return n != 0; })) {
+        const std::uint32_t nodes = options.speculative.draft_tree_nodes[0];
+        if (nodes == 0) {
+            throw std::invalid_argument(label + " verifies DFlash2 trees in one-row rounds only: the first "
+                                        "--draft-tree-nodes entry sizes them");
+        }
+        if (const char* why = dflash2_tree_obstacle(options); why != nullptr) {
+            throw std::invalid_argument(label + " --draft-tree-nodes: " + why);
+        }
+        const std::uint32_t drafts = options.speculative.draft_tokens;
+        if (nodes < drafts + 2U || nodes > 32U) {
+            throw std::invalid_argument(label + " --draft-tree-nodes must be draft tokens + 2 (" +
+                                        std::to_string(drafts + 2U) + ") to 32");
+        }
+        if (options.speculative.draft_tree_paths < 2) {
+            throw std::invalid_argument("--draft-tree-paths must be 2..8");
+        }
+    }
+    if (options.speculative.draft_tree_auto && options.speculative.draft_tree_paths < 2) {
+        throw std::invalid_argument("--draft-tree-paths must be 2..8");
     }
     // N-gram trees verify each root-to-leaf path as its own row over the lane's state: side rows write their KV
     // into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
@@ -434,6 +475,47 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
+    // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
+    // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's
+    // widest chain verification (models::qwen4::kOffloadedTreeColumns), launched eagerly, so a second path fits only
+    // beside a chain of at most 3 drafts. --draft-tree-nodes auto (SpeculativeOptions::draft_tree_auto) gives each
+    // tree as many nodes as its paths hold within those columns where trees run, and verifies chains elsewhere; the
+    // resolved options (Engine::options()) keep auto where trees run.
+    // A fixed draft length past that (no --spec-min-p cut shortens a chain) leaves no tree round room for a second
+    // path: a table is refused and auto verifies chains.
+    const char* const offloaded_obstacle =
+        !resident_experts && options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                !options.speculative.draft_tokens_auto && options.speculative.draft_min_p.value_or(0.0F) <= 0.0F &&
+                options.speculative.draft_tokens > static_cast<std::uint32_t>(models::qwen4::kOffloadedTreeColumns / 2 - 1)
+            ? "offloaded experts verify a tree round in at most 8 columns, so a second path fits only beside a chain of "
+              "at most 3 drafts, and a fixed --draft-tokens past 3 verifies all of its drafts (--draft-tokens auto or "
+              "--spec-min-p shortens them)"
+            : nullptr;
+    if (options.speculative.draft_tree_nodes[0] != 0 && offloaded_obstacle != nullptr) {
+        throw std::invalid_argument(label + " --draft-tree-nodes: " + offloaded_obstacle);
+    }
+    if (options.speculative.draft_tree_auto) {
+        const char* why = dflash2_tree_obstacle(options);
+        if (why == nullptr) { why = offloaded_obstacle; }
+        if (why != nullptr) {
+            options.speculative.draft_tree_auto = false;
+            report(options, DiagnosticLevel::Warning,
+                   "--draft-tree-nodes auto: " + label + " verifies chains here (" + why + ")");
+        }
+    }
+    const bool dflash2_trees = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                               (options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] != 0);
+    if (dflash2_trees) {
+        const std::uint32_t paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
+                                                            models::qwen4::kNgramTreeMaximumPaths);
+        report(options, DiagnosticLevel::Info,
+               std::string("DFlash2 trees") + (options.speculative.draft_tree_auto ? " (--draft-tree-nodes auto)" : "") +
+                   ": a one-row round may verify its drafter's tree, up to " + std::to_string(paths) + " paths of " +
+                   (resident_experts ? "at most 16 columns together (CUDA Graphs captured at startup)"
+                                     : "at most 8 columns together (offloaded experts: a second path fits beside a "
+                                       "chain of at most 3 drafts)") +
+                   ", when its measured cost per expected token is lower than the chain's");
+    }
     // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
     // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
     if (const auto& moe = plan.config().text.moe; !resident_experts && moe.a4_prompts) {
@@ -543,14 +625,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     models::qwen4::ProgramOptions program_options;
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
-    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): Qwen4-35B-A3B's generation Program gates its requests
-    // with the sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal
-    // scoring Program scores every window on the stock model (its lane bytes stay 0).
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the generation Program gates its requests with the
+    // sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal scoring
+    // Program scores every window on the stock model (its lane bytes stay 0).
     if (options.dynamic_ablation) {
-        if (plan.config().text.architecture_name != "Qwen4MoeForCausalLM") {
-            throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only, not " +
-                                        plan.config().text.architecture_name + " (docs/ablate.md)");
-        }
         if (options.lossless) { throw std::invalid_argument("--dynamic-ablation does not combine with --lossless (docs/ablate.md)"); }
         const models::AblateSidecarBinding* ablate = plan.ablate();
         if (ablate == nullptr) {
@@ -634,6 +712,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
                                                ? options.speculative.draft_tokens
                                                : 0U;
+    // DFlash2 trees (validate): the first --draft-tree-nodes entry, one-row rounds' trees; auto the most the option
+    // takes, of which the plan keeps what its paths hold within a tree round's columns (Qwen4-35B-A3B's 7-draft block
+    // in VRAM: 15, as an entry of 16; offloaded: 7).
+    if (program_options.dflash2_draft_tokens != 0 && dflash2_trees) {
+        program_options.draft_tree_nodes =
+            options.speculative.draft_tree_auto ? 32U : options.speculative.draft_tree_nodes[0];
+        program_options.draft_tree_paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
+                                                                    models::qwen4::kNgramTreeMaximumPaths);
+    }
     // A fixed draft length verifies every draft unless --spec-min-p asks for the cut.
     program_options.auto_draft_length = options.speculative.draft_tokens_auto;
     // MTP's automatic length cuts by its drafts' cumulative acceptance (MtpCumulative) and DFlash2's
@@ -1125,13 +1212,17 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                "loop adapter " + loop->source.string() + ": " + loop->describe() + "; " +
                    std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
     }
-    // Qwen4-35B-A3B: the chat template's tokens that open and end a user message (--dynamic-ablation's gate reads the
-    // ends; causal scoring offers the hidden states there, ScoreOptions::hidden_states_at_last_user_end).
-    if (instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM") {
+    // The chat template's tokens that open and end a user message, and <tool_response>, which marks Flash-Next's tool
+    // results (rendered as user messages; models/ablate/turns.h): --dynamic-ablation's gate reads the user messages'
+    // ends, and causal scoring offers the hidden states there (ScoreOptions::hidden_states_at_last_user_end).
+    {
+        const std::string model = instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM"
+                                      ? "Qwen4-35B-A3B"
+                                      : "Qwen3.8-Flash-Next";
         const auto one = [&](std::string_view text) {
             const std::vector<TokenId> ids = instance->frontend.tokenize_text(text);
             if (ids.size() != 1) {
-                throw std::invalid_argument("Qwen4-35B-A3B: the tokenizer does not hold '" + std::string(text) +
+                throw std::invalid_argument(model + ": the tokenizer does not hold '" + std::string(text) +
                                             "' as one token");
             }
             return ids.front();
@@ -1139,6 +1230,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.gate_open_token = one("<|im_start|>");
         program_options.gate_user_token = one("user");
         program_options.gate_end_token  = one("<|im_end|>");
+        // Flash-Next's template renders tool results as user messages of <tool_response> blocks, so its tokenizer
+        // must hold the token (else every tool result would read as a user turn); Qwen4-35B-A3B's renders role `tool`,
+        // where the token is only a further guard.
+        if (model == "Qwen3.8-Flash-Next") {
+            program_options.gate_tool_token = one("<tool_response>");
+        } else {
+            const std::vector<TokenId> tool = instance->frontend.tokenize_text("<tool_response>");
+            program_options.gate_tool_token = tool.size() == 1 ? tool.front() : TokenId{-1};
+        }
     }
     // --dynamic-ablation: the Model's gate.
     if (program_options.ablation_gate != nullptr) {
@@ -1161,17 +1261,27 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
 
     program_options.vram_in_use_before_load = before.device_total - std::min(before.device_total, before.device_free);
-    // Routed experts that are W4A4 by their checkpoint, run here with 16-bit activations (--a16-activations) or on
-    // the 8-bit route (--a8-activations): the default follows NVIDIA's specification, so the launch says so.
+    // Routed experts that are W4A4 by their checkpoint: under --a16-activations or --a8-activations they run as 16-bit
+    // banks, whose decode and verification calls take 16-bit activations (--a8-activations changes prompts only:
+    // owner, 2026-12-05); with neither, prompts keep NVIDIA's 4-bit specification and decode keeps it too unless
+    // MoeConfig::a16_decode (candidates DP-02, opt-in until measured). The launch says which.
     if (const auto& moe = instance->model->config().text.moe; moe.a4_native && moe.a16_experts) {
+        // TEMPORARY (candidates DP-02): under INFERNIX_TMP_A16_DECODE --a8-activations' 8-bit route runs in prompt
+        // calls alone (ForwardFastPaths::a8_experts_prompts_only).
+        const bool a8_prompts_only = options.a8_activations && temporary_switches::flag("INFERNIX_TMP_A16_DECODE");
         report(options, DiagnosticLevel::Warning,
                std::string(options.a8_activations ? "--a8-activations" : "--a16-activations") +
                    ": this artifact's routed experts are NVIDIA's W4A4 NVFP4, which the checkpoint specifies with "
                    "4-bit activations at NVIDIA's calibrated scales; they now run with " +
                    (options.a8_activations ? "8-bit" : "16-bit") +
-                   " activations instead, which changes the output and reads long prompts more slowly. The default "
+                   (a8_prompts_only ? " activations in prompt calls (16-bit in decode and verification)" : " activations") +
+                   " instead, which changes the output and reads long prompts more slowly. The default "
                    "4-bit route follows NVIDIA's specification, is faster on prompts and is the recommended "
                    "configuration");
+    } else if (moe.a16_decode) {
+        report(options, DiagnosticLevel::Info,
+               "this artifact's routed experts are NVIDIA's W4A4 NVFP4: prompts run them with the checkpoint's 4-bit "
+               "activations, decode and verification with 16-bit activations (W4A16 over the stored multipliers)");
     }
     // --a8-activations: the 8-bit activation routes (applied before the plan), in decode and verification calls and in
     // prefill calls. Every other call keeps its route.
@@ -1330,6 +1440,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
+        // W4A4 banks' decode on 16-bit activations (MoeConfig::a16_decode) changes the state decode writes.
+        if (instance->model->config().text.moe.a16_decode) { signature += ";decode_experts=a16"; }
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: expert-a4-residual-3's three A4 terms by default,
         // the BF16 prompt route under --reproducible or --a16-activations, two A4 terms under --a8-activations; its FP8
         // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the

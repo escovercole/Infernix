@@ -265,6 +265,30 @@ INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane
 requests (verify calls of at most 8 columns; the FP8 artifact's rounds of five to seven requests, up to 14
 columns, were not compared against the exact head). The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
 
+Resident experts' `dflash2-rows` rounds of five and six requests (one draft a request, since 2026-12-08), against
+rounds of at most four requests (five or more decoding plain), Dense8, `decode_quality_gen` 16 x (512 + 256), DFlash2
+with `--draft-tokens auto`, sampled at temperature 1, A B B A on one build, tok/s with the prompts (decode-phase
+seconds summed over the lanes in brackets):
+
+| Lanes | Rounds of up to four | Rounds of up to six | Rounds of up to eight (not taken) |
+|---:|---|---|---|
+| 5 | 793.2-809.4 (20.59 s) | 823.2-826.5 (19.99 s), +2.9 % | the same rounds as six |
+| 6 | 908.3-908.4 (21.07 s) | 909.7-910.1 (21.10 s), level | the same rounds as six |
+| 7 | 957.7-959.8 (22.43 s) | 956.7-960.2 (22.42 s), level | 930.4-941.4 (23.41 s), -2.3 % |
+| 8 | 1,049.4-1,053.8 (25.53-25.54 s) | 1,048.3-1,049.5 (25.50 s), level | 985.8 (27.20 s, one run), -6.2 % |
+
+(The rows at five and six lanes and the eight-row column ran in one window, the six-row column at seven and eight lanes
+in another, each against its own rounds of up to four.) At seven and eight lanes rounds of five and six requests form
+only while fewer requests decode (a lane prefilling, the last requests finishing). Rounds of seven and
+eight requests drafted about as much as without the per-row-count gate (2,532 against 2,607 drafts at seven lanes),
+so the measured round costs did not stop them; the loss there is not explained. The bit-exact artifact gained with
+rounds of up to eight (807.4 -> 823.4 tok/s at seven lanes, +2.0 %; 883.2 -> 907.1 at eight, +2.7 %) and was level with
+rounds of up to six at eight lanes (an earlier build of the gate); one ceiling serves both artifacts, so it gives up
+those 2-3 %. The bit-exact artifact at five and six lanes and greedy output at five and six lanes were not measured
+with this build. `--reproducible` gave the same tokens with rounds of up to eight as with rounds of up to four at
+eight lanes on both artifacts. The rounds of five and six rows cost, at eight lanes, 8 more startup graphs (64 -> 72,
+106 -> 120 MiB) and 2 MiB more workspace: 34 MiB less VRAM free after startup, which an automatic KV capacity gives up.
+
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
 text and Infernix code, sampled at temperature 1, each run a fresh process starting from the built-in expert order,
@@ -340,6 +364,28 @@ requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 
 and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
 against the engine before 2026-12-06 was not measured.
 
+N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2) and their trees (`--ngram-tree-nodes`) run as on
+Qwen3.8-Flash-Next ([n-gram trees](ngram.md#n-gram-trees)); with the experts in VRAM their tree rounds replay CUDA
+Graphs captured at startup, as DFlash2 trees' do. `--draft-tree-nodes N` (with `--spec dflash2`, `N` from
+`draft tokens + 2` to 32) or `auto` lets a one-request round verify a tree of DFlash2 drafts in place of its chain: the
+chain is the tree's main chain, and up to `--draft-tree-paths` (at most 3) branches from the drafter's candidate lattice
+each run as their own row over the request's state, 16 columns together with the routed experts in VRAM (the NVFP4
+artifacts on a 32 GB card) and 8 with them offloaded (the FP8 artifact; uncaptured, and a second branch fits only beside
+a chain of at most 3 drafts, so a fixed `--draft-tokens` above 3 refuses `N` and `auto` verifies chains there). `auto` gives each tree as many tokens as its branches hold in those columns: 15 for the
+7-draft block in VRAM, the tree an `N` of 16 gives, so its plan and rounds are that option's; where trees cannot run
+(`--reproducible`, `--lossless`, `vq2`, `k4v2` or `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
+where an `N` is refused. A round takes the tree only when the request's learned tree gain and the measured round times
+make it faster than the chain ([DFlash2 trees](maintainer/tree-verification.md#qwen4-dflash2-trees)); rounds of several
+requests verify chains.
+On Dense8 at a 32K context the option plans 34 MiB more VRAM at one lane (`--plan`; 56 MiB at four lanes, measured
+before the plan stopped reserving a node a tree's columns cannot hold, which saved 2 MiB at one lane), and its graph
+allowance grows 20 MiB to 276 MiB for the CUDA Graphs of its tree rounds' 22 shapes, captured at startup (one lane: 54
+MiB less left free, the largest context 423,296 tokens against 426,048; the startup graphs took 102 MiB against the
+chains' 40, inside the allowance); `auto` plans the same bytes as `16`. Without the option the plan and every round are unchanged. On
+copy-heavy prompts and prose continuations (2026-12-08, one greedy request) no tree beat the chain: the option's probes
+verified 4 trees in about 900 rounds, decode 0.35 % slower on the copies with the chain's text, and 5.2 % slower on
+prose, whose greedy text differed from the chain's in 3 of 8 segments, which accepted fewer drafts.
+
 ## Routes and precision
 
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
@@ -349,8 +395,12 @@ against the engine before 2026-12-06 was not measured.
 - A fifth, `dflash2-rows`, drafts rounds of two to four requests with DFlash2: one proposal for all of them and one
   verify call of at most 8 columns (a ninth column costs about four times another: the calls leave the narrow decode
   routes), the drafts per request chosen each round from their calibrated probabilities against the rounds'
-  measured cost, and a plain round where drafting would not pay. With resident experts rounds of five or more
-  requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
+  measured cost, and a plain round where drafting would not pay. With resident experts (Dense8, the bit-exact
+  artifact) and `--draft-tokens auto`, since 2026-12-08 rounds of five and six requests take one draft a request (10
+  and 12 columns), each row count drafting only once its own measured plain rounds say it pays; rounds of seven or more
+  requests decode plain (drafting them lost on Dense8: 0.977 of the speed of rounds of at most four at seven lanes,
+  0.938 at eight; the timings are in [Drafting](#drafting)). With a fixed `--draft-tokens`, or MTP as the drafter,
+  rounds of five or more requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
   than plain rounds of five to seven, while a single 16-column cap for every row count (more drafts a request at four
   or fewer) lost 1.3 % at four lanes. Since 2026-12-06 its experts' narrow kernels take calls of up to 16 columns, and
@@ -556,14 +606,19 @@ becomes `<t seconds><|vision_start|>...<|vision_end|>` inside the template's own
 The artifact renders Qwen's compat chat template, which encodes conversations as the release's reference encoder
 (`encoding_qwen4.py`) does: the same text and ids for every thinking control, preserved reasoning, tools and tool
 results. Reasoning effort maps none to thinking off, minimal and low to low, medium and high to high, and xhigh and max
-to xhigh. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
+to xhigh. The template closes reasoning tightly, `<think>reasoning</think>answer` with no line breaks around the marker
+(the encoder trims both sides), and Infernix reads that close from the template when it loads: a reached thinking budget
+commits Qwen's early-close guidance, or `--thinking-budget-message`, followed by `</think>` alone (a message that ends
+with `</think>`, with or without line breaks around it, has it replaced by the bare marker), and a constrained turn
+(tools or a JSON answer) begins its answer right after the close token, where the Qwen3.5-family models require
+`\n\n`. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
 (`--tolerant-tool-calls on`, this model's default for now) with its normalization and recovery, and with
 `--tolerant-tool-calls off` in its strict all-or-nothing form. Where it reads output differently from the release's
 reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-chat-completions).
 
 ## Ablation sidecars
 
-`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
+`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (a direction 2,048 wide)
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
 fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate
@@ -594,7 +649,7 @@ measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#loope
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`; the start refuses it) and GGUF imports.
+- LoRA adapters, tree verification of MTP drafts (the start refuses both) and GGUF imports.
 
 ## Performance
 

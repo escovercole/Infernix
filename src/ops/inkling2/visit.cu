@@ -116,11 +116,35 @@ __device__ __forceinline__ void transpose_round(const float (&x)[M], float (&y)[
     }
 }
 
-// N H-vector sums at once: each thread's partials in v, the totals back in v (every thread holds them). The pinned
-// order (visit_math.h): a warp's 32 partials by the xor butterfly (offsets 16, 8, 4, 2, 1), the 9 warps folded from
-// +0.0. N >= 2 runs the butterfly transposed (the same pairs and order, FP32 addition being commutative): after the five
-// rounds value n is held by the lane whose 5 bits are n's reversed, which stores the warp's sum; then lane n of every
-// warp folds value n's 9 warp sums and the warp broadcasts the totals.
+// N H-vector sums at once from each thread's partials in v. The pinned order (visit_math.h): a warp's 32 partials by the
+// xor butterfly (offsets 16, 8, 4, 2, 1), the 9 warps folded from +0.0. N >= 2 runs the butterfly transposed (the same
+// pairs and order, FP32 addition being commutative): after the five rounds value n is held by the lane whose 5 bits are
+// n's reversed, which stores the warp's sum; then lane n of every warp folds value n's 9 warp sums.
+// cta_sum_lanes<N> (N >= 2) returns total n on lane n (< N) of every warp, 0 on the other lanes; cta_sum<N> puts the
+// totals back in v, every thread holding them (the warp broadcasts them).
+template <int N>
+__device__ __forceinline__ float cta_sum_lanes(const float (&v)[N], float (&scratch)[N][kWarpsH]) {
+    static_assert(N >= 2 && N <= 32, "cta_sum_lanes: 2-32 sums");
+    const int lane = static_cast<int>(threadIdx.x & 31U), warp = static_cast<int>(threadIdx.x >> 5);
+    constexpr int M1 = (N + 1) / 2, M2 = (M1 + 1) / 2, M3 = (M2 + 1) / 2, M4 = (M3 + 1) / 2;
+    static_assert((M4 + 1) / 2 == 1, "cta_sum: five rounds leave one value a lane");
+    float y1[M1], y2[M2], y3[M3], y4[M4], y5[1];
+    transpose_round<N>(v, y1, lane, 16);
+    transpose_round<M1>(y1, y2, lane, 8);
+    transpose_round<M2>(y2, y3, lane, 4);
+    transpose_round<M3>(y3, y4, lane, 2);
+    transpose_round<M4>(y4, y5, lane, 1);
+    const int held = static_cast<int>(__brev(static_cast<unsigned>(lane)) >> 27);
+    if (held < N) { scratch[held][warp] = y5[0]; }
+    __syncthreads();
+    float total = 0.0F;
+    if (lane < N) {
+#pragma unroll
+        for (int w = 0; w < kWarpsH; ++w) { total = canon::add_rn(total, scratch[lane][w]); }
+    }
+    return total;
+}
+
 template <int N>
 __device__ __forceinline__ void cta_sum(float (&v)[N], float (&scratch)[N][kWarpsH]) {
     static_assert(N >= 1 && N <= 32, "cta_sum: 1-32 sums");
@@ -135,24 +159,24 @@ __device__ __forceinline__ void cta_sum(float (&v)[N], float (&scratch)[N][kWarp
         for (int w = 0; w < kWarpsH; ++w) { total = canon::add_rn(total, scratch[0][w]); }
         v[0] = total;
     } else {
-        constexpr int M1 = (N + 1) / 2, M2 = (M1 + 1) / 2, M3 = (M2 + 1) / 2, M4 = (M3 + 1) / 2;
-        static_assert((M4 + 1) / 2 == 1, "cta_sum: five rounds leave one value a lane");
-        float y1[M1], y2[M2], y3[M3], y4[M4], y5[1];
-        transpose_round<N>(v, y1, lane, 16);
-        transpose_round<M1>(y1, y2, lane, 8);
-        transpose_round<M2>(y2, y3, lane, 4);
-        transpose_round<M3>(y3, y4, lane, 2);
-        transpose_round<M4>(y4, y5, lane, 1);
-        const int held = static_cast<int>(__brev(static_cast<unsigned>(lane)) >> 27);
-        if (held < N) { scratch[held][warp] = y5[0]; }
-        __syncthreads();
-        float total = 0.0F;
-        if (lane < N) {
-#pragma unroll
-            for (int w = 0; w < kWarpsH; ++w) { total = canon::add_rn(total, scratch[lane][w]); }
-        }
+        const float total = cta_sum_lanes<N>(v, scratch);
 #pragma unroll
         for (int n = 0; n < N; ++n) { v[n] = __shfl_sync(kAll, total, n); }
+    }
+}
+
+// The H-wide RMS factors of N vectors from the threads' partial sums of squares v (cta_sum's reduction): v[n] becomes
+// rms_factor(total n). Lane n computes factor n and the shuffles hand it to every lane: the same operations as every
+// thread computing all N (the same bits), in one chain a warp instead of N.
+template <int N>
+__device__ __forceinline__ void cta_rms_factors(float (&v)[N], float (&scratch)[N][kWarpsH]) {
+    if constexpr (N == 1) {
+        cta_sum<1>(v, scratch);
+        v[0] = rms_factor(v[0], static_cast<float>(kHidden));
+    } else {
+        const float r = rms_factor(cta_sum_lanes<N>(v, scratch), static_cast<float>(kHidden));
+#pragma unroll
+        for (int n = 0; n < N; ++n) { v[n] = __shfl_sync(kAll, r, n); }
     }
 }
 
@@ -202,8 +226,51 @@ struct Mix {
 // chosen by the block count would be a dynamic index, which puts the sources in local memory).
 constexpr int kPartial = kMaxSources - 1;
 
+// The mixes' softmax weights from the scores' totals, lane i holding score i (cta_sum_lanes<kD>): lane i returns score
+// i's weight in its query's softmax over the query's active sources (0 for an inactive source and on lanes kD ..). A
+// query's maximum and denominator are taken in source order from its scores, gathered by shuffles: the operations and
+// orders of a thread computing every weight itself (the same bits), in one chain a warp instead of kD. Read weight s
+// of the query whose scores start at base with __shfl_sync(kAll, w, base + s).
+template <int QA, int QB, bool Fast>
+__device__ __forceinline__ float mix_weight(float dl, int blocks) {
+    using M = Mix<QA, QB>;
+    static_assert(M::kD <= 32, "mix_weight: a lane a score");
+    constexpr int kMax  = kMaxSources;
+    const int lane      = static_cast<int>(threadIdx.x & 31U);
+    const auto in_a     = [blocks](int s) { return s < blocks || s == kPartial; };
+    // Lane i's query group: A (kMaxSources scores a query) or B (kSB); base its first score, si its source.
+    const bool a        = QB == 0 || lane < QA * kMaxSources;
+    const int base      = a ? lane / kMaxSources * kMaxSources : lane - (lane - QA * kMaxSources) % (QB > 0 ? M::kSB : 1);
+    const int si        = lane - base;
+    const auto active   = [&](int s) { return a ? in_a(s) : s < M::kSB; };
+    const float p       = canon::mul_rn(dl, kMixScale);
+    float m             = __shfl_sync(kAll, p, (a ? base + kPartial : base) & 31); // an active source's score
+#pragma unroll
+    for (int s = 0; s < kMax; ++s) {
+        const float v = __shfl_sync(kAll, p, (base + s) & 31);
+        if (active(s)) { m = v > m ? v : m; }
+    }
+    const bool mine = lane < M::kD && active(si);
+    float e         = 0.0F;
+    if (mine) {
+        if constexpr (Fast) {
+            e = canon::exp_nonpos(canon::add_rn(p, -m));
+        } else {
+            e = canon::exp_c(canon::add_rn(p, -m));
+        }
+    }
+    float den = 0.0F;
+#pragma unroll
+    for (int s = 0; s < kMax; ++s) {
+        const float v = __shfl_sync(kAll, e, (base + s) & 31);
+        if (active(s)) { den = canon::add_rn(den, v); }
+    }
+    return mine ? canon::div_rn(e, den) : 0.0F;
+}
+
 // src: group A's `blocks` completed blocks at 0 .. blocks - 1 and its partial at kPartial (unused slots zero),
-// group B's sources at kMaxSources ..; normalized in place. Slot order is source order.
+// group B's sources at kMaxSources ..; normalized in place. Slot order is source order. The norm factors and softmax
+// weights are computed once a warp (cta_rms_factors, mix_weight).
 template <int QA, int QB, bool Fast = false>
 __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], int blocks,
                                             const float (&q)[Mix<QA, QB>::kQ][8], float (&out)[Mix<QA, QB>::kQ][8],
@@ -211,15 +278,14 @@ __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], in
                                             float (&s2)[Mix<QA, QB>::kD][kWarpsH]) {
     using M = Mix<QA, QB>;
     const auto in_a = [blocks](int s) { return s < blocks || s == kPartial; };
-    float sq[M::kS];
+    float r[M::kS];
 #pragma unroll
-    for (int s = 0; s < M::kS; ++s) { sq[s] = s >= kMaxSources || in_a(s) ? fold8(src[s], src[s]) : 0.0F; }
-    cta_sum<M::kS>(sq, s1);
+    for (int s = 0; s < M::kS; ++s) { r[s] = s >= kMaxSources || in_a(s) ? fold8(src[s], src[s]) : 0.0F; }
+    cta_rms_factors<M::kS>(r, s1);
 #pragma unroll
     for (int s = 0; s < M::kS; ++s) {
-        const float r = rms_factor(sq[s], static_cast<float>(kHidden));
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { src[s][j] = canon::mul_rn(src[s][j], r); }
+        for (int j = 0; j < 8; ++j) { src[s][j] = canon::mul_rn(src[s][j], r[s]); }
     }
     float d[M::kD];
 #pragma unroll
@@ -234,35 +300,17 @@ __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], in
             d[QA * kMaxSources + qi * M::kSB + s] = fold8(q[QA + qi], src[kMaxSources + s]);
         }
     }
-    cta_sum<M::kD>(d, s2);
+    const float pw     = mix_weight<QA, QB, Fast>(cta_sum_lanes<M::kD>(d, s2), blocks);
+    constexpr int kMax = kMaxSources;
 #pragma unroll
     for (int qi = 0; qi < M::kQ; ++qi) {
-        const bool a       = qi < QA;
-        const int base     = a ? qi * kMaxSources : QA * kMaxSources + (qi - QA) * M::kSB;
-        const int first    = a ? 0 : kMaxSources;
-        constexpr int kMax = kMaxSources;
-        const auto active  = [&](int s) { return a ? in_a(s) : s < M::kSB; };
+        const bool a      = qi < QA;
+        const int base    = a ? qi * kMaxSources : QA * kMaxSources + (qi - QA) * M::kSB;
+        const int first   = a ? 0 : kMaxSources;
+        const auto active = [&](int s) { return a ? in_a(s) : s < M::kSB; };
         float p[kMax];
-        float m = canon::mul_rn(d[a ? base + kPartial : base], kMixScale); // an active source's score
 #pragma unroll
-        for (int s = 0; s < kMax; ++s) {
-            p[s] = active(s) ? canon::mul_rn(d[base + s], kMixScale) : 0.0F;
-            if (active(s)) { m = p[s] > m ? p[s] : m; }
-        }
-        float den = 0.0F;
-#pragma unroll
-        for (int s = 0; s < kMax; ++s) {
-            if (active(s)) {
-                if constexpr (Fast) {
-                    p[s] = canon::exp_nonpos(canon::add_rn(p[s], -m));
-                } else {
-                    p[s] = canon::exp_c(canon::add_rn(p[s], -m));
-                }
-                den  = canon::add_rn(den, p[s]);
-            }
-        }
-#pragma unroll
-        for (int s = 0; s < kMax; ++s) { p[s] = active(s) ? canon::div_rn(p[s], den) : 0.0F; }
+        for (int s = 0; s < kMax; ++s) { p[s] = __shfl_sync(kAll, pw, (base + s) & 31); }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             float acc = 0.0F;
@@ -300,20 +348,17 @@ __device__ __forceinline__ void mix_columns_lean(const uint4 (&raw)[Mix<QA, QB>:
             unpack8(raw[s], v);
         }
     };
-    float sq[M::kS];
+    float r[M::kS];
 #pragma unroll
     for (int s = 0; s < M::kS; ++s) {
-        sq[s] = 0.0F;
+        r[s] = 0.0F;
         if (s >= kMaxSources || in_a(s)) {
             float v[8];
             values(s, v);
-            sq[s] = fold8(v, v);
+            r[s] = fold8(v, v);
         }
     }
-    cta_sum<M::kS>(sq, s1);
-    float r[M::kS];
-#pragma unroll
-    for (int s = 0; s < M::kS; ++s) { r[s] = rms_factor(sq[s], static_cast<float>(kHidden)); }
+    cta_rms_factors<M::kS>(r, s1);
     if constexpr (QB > 0) { scales.r[0] = r[kMaxSources], scales.r[1] = r[kMaxSources + 1]; }
     // Source s normalized.
     const auto normalized = [&](int s, float (&v)[8]) {
@@ -340,7 +385,7 @@ __device__ __forceinline__ void mix_columns_lean(const uint4 (&raw)[Mix<QA, QB>:
             }
         }
     }
-    cta_sum<M::kD>(d, s2);
+    const float pw = mix_weight<QA, QB, true>(cta_sum_lanes<M::kD>(d, s2), blocks);
 #pragma unroll
     for (int qi = 0; qi < M::kQ; ++qi) {
         const bool a       = qi < QA;
@@ -349,22 +394,8 @@ __device__ __forceinline__ void mix_columns_lean(const uint4 (&raw)[Mix<QA, QB>:
         constexpr int kMax = kMaxSources;
         const auto active  = [&](int s) { return a ? in_a(s) : s < M::kSB; };
         float p[kMax];
-        float m = canon::mul_rn(d[a ? base + kPartial : base], kMixScale); // an active source's score
 #pragma unroll
-        for (int s = 0; s < kMax; ++s) {
-            p[s] = active(s) ? canon::mul_rn(d[base + s], kMixScale) : 0.0F;
-            if (active(s)) { m = p[s] > m ? p[s] : m; }
-        }
-        float den = 0.0F;
-#pragma unroll
-        for (int s = 0; s < kMax; ++s) {
-            if (active(s)) {
-                p[s] = canon::exp_nonpos(canon::add_rn(p[s], -m));
-                den  = canon::add_rn(den, p[s]);
-            }
-        }
-#pragma unroll
-        for (int s = 0; s < kMax; ++s) { p[s] = active(s) ? canon::div_rn(p[s], den) : 0.0F; }
+        for (int s = 0; s < kMax; ++s) { p[s] = __shfl_sync(kAll, pw, (base + s) & 31); }
         if (!a) { scales.p[qi - QA][0] = p[0], scales.p[qi - QA][1] = p[1]; }
         zero8(out[qi]);
 #pragma unroll
@@ -384,11 +415,12 @@ __device__ __forceinline__ void mix_columns_lean(const uint4 (&raw)[Mix<QA, QB>:
 using detail::Column;
 using detail::column_of;
 using detail::early_history;
+using detail::history_plan;
 using detail::history_row;
-using detail::history_source;
+using detail::HistoryPlan;
+using detail::MapPlan;
 using detail::ring_row;
 using detail::Source;
-using detail::writes_ring;
 
 // The static conv of the thread's 8 channels: taps w[lag][j], values x[lag][j] (lag 0 the current position).
 template <bool Fast = false>
@@ -456,27 +488,27 @@ __device__ __forceinline__ void combine_rows(const uint4 (&e)[kTopK], float (&v)
 }
 
 // A column's conv-history rows k = 1 .. 3 that come from the ring (Source::Ring), raw (the others zero): before the
-// PDL wait when early_history(ring).
-__device__ __forceinline__ void ring_history(const Ring& ring, const ColumnMap& map, const Column& col, int c,
-                                             uint4 (&h)[3]) {
+// PDL wait when early_history(ring). Plan: HistoryPlan or MapPlan (column.cuh), as in the helpers below.
+template <class Plan>
+__device__ __forceinline__ void ring_history(const Ring& ring, const Column& col, const Plan& plan, int c, uint4 (&h)[3]) {
 #pragma unroll
     for (int k = 1; k < 4; ++k) {
-        h[k - 1] = history_source(map, col, k) == Source::Ring ? raw8(history_row(ring, col.lane, col.pos - k) + c)
-                                                                : make_uint4(0U, 0U, 0U, 0U);
+        h[k - 1] = plan.src(k) == Source::Ring ? raw8(history_row(ring, col.lane, col.pos - k) + c)
+                                               : make_uint4(0U, 0U, 0U, 0U);
     }
 }
 
 // The MLP tail of the previous visit for column col: out = bf16(cand + bf16(conv(combined))), the combined output
-// written to the ring. hist: ring_history's rows of tail.ring.
-template <bool Fast = false>
-__device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
+// written to the ring. plan: the column's history plan; hist: ring_history's rows of tail.ring.
+template <bool Fast = false, class Plan>
+__device__ __forceinline__ void mlp_tail(const MlpTail& tail, const Column& col, const Plan& plan, int c,
                                          const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
                                          float (&out)[8]) {
     float x[4][8];
     combine_rows(rows.e, x[0]);
 #pragma unroll
     for (int k = 1; k < 4; ++k) {
-        switch (history_source(map, col, k)) {
+        switch (plan.src(k)) {
         case Source::Zero: zero8(x[k]); break;
         case Source::Call: combine8(tail.experts, col.t - k, c, x[k]); break;
         case Source::Ring: unpack8(hist[k - 1], x[k]); break;
@@ -489,7 +521,7 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& m
 #pragma unroll
     for (int j = 0; j < 8; ++j) { out[j] = canon::add_rn(cand[j], m[j]); }
     round8(out);
-    if (writes_ring(map, col)) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
+    if (plan.ring()) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
 }
 
 // --dynamic-ablation: whether the column's lane is cut (ResidualCut::lane_on; null: every column). One CTA a column, so
@@ -502,8 +534,8 @@ __device__ __forceinline__ bool lane_cut_on(const std::uint8_t* lane_on, const C
 // mlp_tail in the entry's cut instances (--ablate): the conv's output is cut before the add, the ring keeping the uncut
 // combined output. A function of its own, so the plain instances' code is mlp_tail's alone. `on` false
 // (--dynamic-ablation, an uncut lane): no cut at all, the plain tail's arithmetic.
-template <bool Fast = false>
-__device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
+template <bool Fast = false, class Plan>
+__device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const Column& col, const Plan& plan, int c,
                                              const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
                                              float (&out)[8], const float* direction, float alpha, bool on,
                                              float (*scratch)[1][kWarpsH]) {
@@ -511,7 +543,7 @@ __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMa
     combine_rows(rows.e, x[0]);
 #pragma unroll
     for (int k = 1; k < 4; ++k) {
-        switch (history_source(map, col, k)) {
+        switch (plan.src(k)) {
         case Source::Zero: zero8(x[k]); break;
         case Source::Call: combine8(tail.experts, col.t - k, c, x[k]); break;
         case Source::Ring: unpack8(hist[k - 1], x[k]); break;
@@ -525,7 +557,7 @@ __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMa
 #pragma unroll
     for (int j = 0; j < 8; ++j) { out[j] = canon::add_rn(cand[j], m[j]); }
     round8(out);
-    if (writes_ring(map, col)) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
+    if (plan.ring()) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
 }
 
 // The direction's 8 words a cut instance reads before its PDL wait; nothing at all in a plain instance.
@@ -589,8 +621,8 @@ __device__ __forceinline__ void conv_lean(const std::uint16_t* taps, int c, cons
 }
 
 // mlp_tail / mlp_tail_cut with one lag's rows in registers at a time.
-template <bool Cut>
-__device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
+template <bool Cut, class Plan>
+__device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const Column& col, const Plan& plan, int c,
                                               const float* direction, float alpha, bool on, float (*scratch)[1][kWarpsH],
                                               float (&out)[8]) {
     const auto lag = [&](int k, float (&x)[8]) {
@@ -598,7 +630,7 @@ __device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const ColumnM
             combine8_raw(tail.experts, col.t, c, x);
             return;
         }
-        switch (history_source(map, col, k)) {
+        switch (plan.src(k)) {
         case Source::Zero: zero8(x); break;
         case Source::Call: combine8_raw(tail.experts, col.t - k, c, x); break;
         case Source::Ring: unpack8(raw8(history_row(tail.ring, col.lane, col.pos - k) + c), x); break;
@@ -618,7 +650,7 @@ __device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const ColumnM
 #pragma unroll
     for (int j = 0; j < 8; ++j) { out[j] = canon::add_rn(cand[j], m[j]); }
     round8(out);
-    if (writes_ring(map, col)) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x0); }
+    if (plan.ring()) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x0); }
 }
 
 // ---------------------------------------------------------------------------- 8-bit rows (--a8-activations)
@@ -736,18 +768,17 @@ __device__ __forceinline__ void entry_emit(const Args& a, int t, int c, std::siz
                                            float (&s3)[NQ + (Messages ? 3 : 0)][kWarpsH], const Norm& norm,
                                            const MessageScales* scales = nullptr) {
     constexpr int QB = Messages ? 3 : 0;
-    float sq[NQ + QB];
+    float r[NQ + QB]; // the outputs' norm factors
 #pragma unroll
-    for (int i = 0; i < NQ + QB; ++i) { sq[i] = fold8(out[i], out[i]); }
-    cta_sum<NQ + QB>(sq, s3);
+    for (int i = 0; i < NQ + QB; ++i) { r[i] = fold8(out[i], out[i]); }
+    cta_rms_factors<NQ + QB>(r, s3);
     if constexpr (!Messages) {
 #pragma unroll
         for (int i = 0; i < NQ; ++i) {
-            const float r = rms_factor(sq[i], static_cast<float>(kHidden));
             float x[8], w[8];
             norm(i, w);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) { x[j] = canon::mul_rn(w[j], canon::mul_rn(out[i][j], r)); }
+            for (int j = 0; j < 8; ++j) { x[j] = canon::mul_rn(w[j], canon::mul_rn(out[i][j], r[i])); }
             if constexpr (NQ == 1) {
 #pragma unroll
                 for (int k = 0; k < 3; ++k) {
@@ -777,9 +808,9 @@ __device__ __forceinline__ void entry_emit(const Args& a, int t, int c, std::siz
                 reinterpret_cast<float4*>(a.message_scales)[static_cast<std::size_t>(k) * gridDim.x + t] =
                     make_float4(scales->r[0], scales->r[1], scales->p[k][0], scales->p[k][1]);
             }
-            const int xi  = NQ == 1 ? 0 : k;
-            const float rx = rms_factor(sq[xi], static_cast<float>(kHidden));
-            const float rm = rms_factor(sq[NQ + k], static_cast<float>(kHidden));
+            const int xi   = NQ == 1 ? 0 : k;
+            const float rx = r[xi];
+            const float rm = r[NQ + k];
             float gx[8], gm[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -839,13 +870,14 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
     [[maybe_unused]] CutWords<kCut> cut_d;
     if constexpr (kCut) { weight8(a.tail_cut.direction + c, cut_d.d); }
     // The tail's column and its ring history (rows of earlier calls) before the wait when early_history; a call with a
-    // history snapshot (a prompt) reads them after it.
+    // history snapshot (a prompt) reads them after it. The column map is read where it is used (MapPlan): a plan kept
+    // through the wait spilled this kernel (9 to 22 words a thread, 12-09), its registers being the queries' and taps'.
     const bool early = tail && early_history(a.tail.ring);
     Column col{};
     uint4 hist[3] = {};
     if (early) {
         col = column_of(a.map, t);
-        ring_history(a.tail.ring, a.map, col, c, hist);
+        ring_history(a.tail.ring, col, MapPlan{a.map, col}, c, hist);
     }
     pdl::enter();
 
@@ -877,16 +909,17 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
     }
     if (tail && !early) {
         col = column_of(a.map, t);
-        ring_history(a.tail.ring, a.map, col, c, hist);
+        ring_history(a.tail.ring, col, MapPlan{a.map, col}, c, hist);
     }
     float h[8], tail_h[8] = {};
     if (tail) {
+        const MapPlan plan{a.map, col};
         if constexpr (kCut) {
             __shared__ float s_cut[1][kWarpsH];
-            mlp_tail_cut<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha,
+            mlp_tail_cut<Fast>(a.tail, col, plan, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha,
                                lane_cut_on(a.tail_cut.lane_on, col), &s_cut);
         } else {
-            mlp_tail<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h);
+            mlp_tail<Fast>(a.tail, col, plan, c, conv, trows, hist, tail_h);
         }
         store8(a.tail_out + row, tail_h);
 #pragma unroll
@@ -970,13 +1003,14 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) entry_wide_kernel(
     uint4 h{};
     if (tail) {
         const Column col = column_of(a.map, t);
+        const MapPlan plan{a.map, col}; // (two or three CTAs an SM: a kept plan spilled the cut instance)
         __shared__ float s_cut[1][kWarpsH];
         float v[8];
         if constexpr (kCut) {
-            mlp_tail_lean<true>(a.tail, a.map, col, c, a.tail_cut.direction + c, a.tail_cut.alpha,
+            mlp_tail_lean<true>(a.tail, col, plan, c, a.tail_cut.direction + c, a.tail_cut.alpha,
                                 lane_cut_on(a.tail_cut.lane_on, col), &s_cut, v);
         } else {
-            mlp_tail_lean<false>(a.tail, a.map, col, c, nullptr, 0.0F, false, nullptr, v);
+            mlp_tail_lean<false>(a.tail, col, plan, c, nullptr, 0.0F, false, nullptr, v);
         }
         store8(a.tail_out + row, v);
         h = pack8(v);
@@ -1022,16 +1056,15 @@ __device__ __forceinline__ void mlp_emit(const Args& a, int t, int c, std::size_
                                          float (&s3)[1 + (Messages ? 1 : 0)][kWarpsH], float (&s4)[kWarpsH], const Norm& norm,
                                          const MessageScales* scales = nullptr) {
     constexpr int QB = Messages ? 1 : 0;
-    float sq[1 + QB];
+    float r[1 + QB]; // the outputs' norm factors
 #pragma unroll
-    for (int i = 0; i < 1 + QB; ++i) { sq[i] = fold8(out[i], out[i]); }
-    cta_sum<1 + QB>(sq, s3);
+    for (int i = 0; i < 1 + QB; ++i) { r[i] = fold8(out[i], out[i]); }
+    cta_rms_factors<1 + QB>(r, s3);
     if constexpr (!Messages) {
-        const float r = rms_factor(sq[0], static_cast<float>(kHidden));
         float xm[8], w[8];
         norm(w);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { xm[j] = canon::mul_rn(w[j], canon::mul_rn(out[0][j], r)); }
+        for (int j = 0; j < 8; ++j) { xm[j] = canon::mul_rn(w[j], canon::mul_rn(out[0][j], r[0])); }
         round8(xm);
         store8(a.x + row, xm);
         if (a.rows.rows != nullptr) { quantize_row(xm, a.rows, t, s4); }
@@ -1045,13 +1078,11 @@ __device__ __forceinline__ void mlp_emit(const Args& a, int t, int c, std::size_
             reinterpret_cast<float4*>(a.message_scales)[t] =
                 make_float4(scales->r[0], scales->r[1], scales->p[0][0], scales->p[0][1]);
         }
-        const float rx = rms_factor(sq[0], static_cast<float>(kHidden));
-        const float rm = rms_factor(sq[1], static_cast<float>(kHidden));
         float gx[8], gm[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            gx[j] = canon::mul_rn(out[0][j], rx);
-            gm[j] = canon::mul_rn(out[1][j], rm);
+            gx[j] = canon::mul_rn(out[0][j], r[0]);
+            gm[j] = canon::mul_rn(out[1][j], r[1]);
         }
         std::uint16_t* gi = a.gate_input + static_cast<std::size_t>(t) * (2 * kHidden);
         store8(gi + c, gx);
@@ -1082,21 +1113,24 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
     if constexpr (!Messages) { weight8(a.norm + c, nw); }
     [[maybe_unused]] CutWords<kCut> cut_d;
     if constexpr (kCut) { weight8(a.cut.direction + c, cut_d.d); }
-    // The column and its ring history (rows of earlier calls) before the wait when early_history; a call with a history
-    // snapshot (a prompt) reads them after it.
-    const bool early = early_history(a.ring);
-    Column col{};
-    uint4 hist[3] = {};
-    if (early) {
-        col = column_of(a.map, t);
-        ring_history(a.ring, a.map, col, c, hist);
-    }
+    // The column and its history plan (the call's upload) before the wait, and its ring history (rows of earlier calls)
+    // too when early_history; a call with a history snapshot (a prompt) reads those rows after it.
+    const bool early       = early_history(a.ring);
+    const Column col       = column_of(a.map, t);
+    const HistoryPlan plan = history_plan(a.map, col);
+    uint4 hist[3]          = {};
+    if (early) { ring_history(a.ring, col, plan, c, hist); }
     pdl::enter();
 
     // Every row the column reads, issued before the first use (none aliases what this kernel writes: the ring is
-    // state, cand FP32).
+    // state, cand FP32): the column's o and the in-call history rows of the post-attention conv among them.
     const std::size_t row = static_cast<std::size_t>(t) * kHidden + c;
     const uint4 ro = raw8(a.o + row);
+    uint4 rcall[3] = {};
+#pragma unroll
+    for (int k = 1; k < 4; ++k) {
+        if (plan.src(k) == Source::Call) { rcall[k - 1] = raw8(a.o + row - static_cast<std::size_t>(k) * kHidden); }
+    }
     uint4 rh{};
     if (!a.boundary) { rh = raw8(a.h + row); }
     uint4 rblk[kPartial] = {};
@@ -1109,24 +1143,21 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
 #pragma unroll
         for (int s = 0; s < 2; ++s) { rmsg[s] = raw8(a.message_sources[s] + row); }
     }
-    if (!early) {
-        col = column_of(a.map, t);
-        ring_history(a.ring, a.map, col, c, hist);
-    }
+    if (!early) { ring_history(a.ring, col, plan, c, hist); }
     // The post-attention conv of W_o's output (the call holds every column's o, so in-call history is a load).
     float x[4][8];
     unpack8(ro, x[0]);
 #pragma unroll
     for (int k = 1; k < 4; ++k) {
-        switch (history_source(a.map, col, k)) {
+        switch (plan.src(k)) {
         case Source::Zero: zero8(x[k]); break;
-        case Source::Call: load8(a.o + row - static_cast<std::size_t>(k) * kHidden, x[k]); break;
+        case Source::Call: unpack8(rcall[k - 1], x[k]); break;
         case Source::Ring: unpack8(hist[k - 1], x[k]); break;
         }
     }
     float attn[8];
     conv8<Fast>(conv, x, attn);
-    if (writes_ring(a.map, col)) { store8(ring_row(a.ring, col.lane, col.pos) + c, x[0]); }
+    if (plan.ring()) { store8(ring_row(a.ring, col.lane, col.pos) + c, x[0]); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
         if (lane_cut_on(a.cut.lane_on, col)) { cut8(attn, cut_d.d, a.cut.alpha, &s_cut); }
@@ -1196,13 +1227,14 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_ker
         }
     }
     const Column col = column_of(a.map, t);
+    const MapPlan plan{a.map, col}; // (two or three CTAs an SM: registers kept short, as in entry_wide_kernel)
     // The post-attention conv of W_o's output (the call holds every column's o, so in-call history is a load).
     const auto lag = [&](int k, float (&x)[8]) {
         if (k == 0) {
             unpack8(raw8(a.o + row), x);
             return;
         }
-        switch (history_source(a.map, col, k)) {
+        switch (plan.src(k)) {
         case Source::Zero: zero8(x); break;
         case Source::Call: load8(a.o + row - static_cast<std::size_t>(k) * kHidden, x); break;
         case Source::Ring: unpack8(raw8(history_row(a.ring, col.lane, col.pos - k) + c), x); break;
@@ -1210,7 +1242,7 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_ker
     };
     float attn[8], x0[8];
     conv_lean(a.conv, c, lag, attn, x0);
-    if (writes_ring(a.map, col)) { store8(ring_row(a.ring, col.lane, col.pos) + c, x0); }
+    if (plan.ring()) { store8(ring_row(a.ring, col.lane, col.pos) + c, x0); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
         if (lane_cut_on(a.cut.lane_on, col)) {
@@ -1253,7 +1285,9 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_ker
 // One CTA per (column, kind): a kind's gating and norm need only its own vectors, so the kinds run side by side. Wide (calls of more
 // than kNarrowColumns columns): a flat grid with a column's kinds together, the columns from the last down, so a column reads its
 // mix and message rows once for the three kinds and the projections' last-written rows first, while L2 still holds them.
-template <bool Wide>
+// Activated (GateExitArgs::fg_activated): fg holds tanh(f) and tanh(g), so the gate only blends; the tanhs, two a value
+// (half this kernel's time, 2026-12-09), are then spread over the forget-gain projection's CTAs.
+template <bool Wide, bool Activated>
 __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs a) {
     __shared__ float s1[1][kWarpsH];
     __shared__ float s2[kWarpsH];
@@ -1289,7 +1323,13 @@ __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs 
     load8(fg + c, f);
     load8(fg + kHidden + c, g);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { x[j] = message_gate<true>(xv[j], m[j], f[j], g[j]); }
+    for (int j = 0; j < 8; ++j) {
+        if constexpr (Activated) {
+            x[j] = message_blend(xv[j], m[j], f[j], g[j]);
+        } else {
+            x[j] = message_gate<true>(xv[j], m[j], f[j], g[j]);
+        }
+    }
     float sq[1] = {fold8(x, x)};
     cta_sum<1>(sq, s1);
     const float r = rms_factor(sq[0], static_cast<float>(kHidden));
@@ -1463,6 +1503,9 @@ void check_entry(const EntryArgs& a) {
         if (a.tail.cand == nullptr || a.tail.conv == nullptr || a.tail_out == nullptr) {
             throw std::invalid_argument("inkling2 visit_entry: a tail needs its cand, conv taps and output");
         }
+        if (!aligned16(a.tail.cand) || !aligned16(a.tail.conv) || !aligned16(a.tail_out)) {
+            throw std::invalid_argument("inkling2 visit_entry: a tail's cand, conv taps and output are 16-byte aligned");
+        }
     }
     if (a.input == nullptr && !tail) { throw std::invalid_argument("inkling2 visit_entry: the visit needs an input"); }
     if (a.queries != nullptr) {
@@ -1569,10 +1612,12 @@ void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
     }
     if (a.columns <= kFastColumns) {
         const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), static_cast<unsigned>(a.kinds)), dim3(kThreads), 0, stream};
-        CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel<false>, a));
+        CUDA_CHECK(a.fg_activated ? pdl::launch_consumer(config, gate_exit_kernel<false, true>, a)
+                                  : pdl::launch_consumer(config, gate_exit_kernel<false, false>, a));
     } else {
         const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns * a.kinds)), dim3(kThreads), 0, stream};
-        CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel<true>, a));
+        CUDA_CHECK(a.fg_activated ? pdl::launch_consumer(config, gate_exit_kernel<true, true>, a)
+                                  : pdl::launch_consumer(config, gate_exit_kernel<true, false>, a));
     }
 }
 

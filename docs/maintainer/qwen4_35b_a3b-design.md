@@ -409,7 +409,17 @@ Outside Phase A:
     against the engine before; the narrow calls measured without the fork; the eight-lane staging gain not
     explained; the final build untimed, its default checked to reproduce the timed arms' rounds and accepted drafts
     at seven and eight lanes) are in [Drafting](../qwen4-35b-a3b.md#drafting); greedy rounds of eight rows part from
-    plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts keep rounds within 8 columns.
+    plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts with
+    DFlash2 and `--draft-tokens auto` take rounds of five and six rows at one draft a row since 2026-12-08
+    (`kRowsResidentMaxRows`; 10 and 12 columns, the experts on their exact route: the narrow kernels, then the limb
+    route, the same bits; the dense projections on the Exact route, whose 8-bit fast paths take prompt calls only).
+    A row count without a measured prior (five to eight rows) leaves every 8th round plain until it has its own plain
+    cycles (`rows_propose`), and its gain average restarts then (`RowsCycles::gain_rounds`), so the prior's guess does
+    not price drafting for good. Dense8, sampled: five lanes +2.9 %, six level, seven and eight level; rounds of seven
+    and eight rows drafting lost (0.977 and 0.938) although they drafted about as much as before the gate, so they
+    decode plain; the bit-exact artifact's +2.0 % and +2.7 % at seven and eight lanes with eight rows are given up for
+    one ceiling ([Drafting](../qwen4-35b-a3b.md#drafting)). A fixed `--draft-tokens` and mtp-rows keep rounds within
+    8 columns.
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
 
@@ -1714,8 +1724,8 @@ Follows `docs/maintainer/op-development.md`:
 ### 15A.1 Static `--ablate` (reuse)
 
 - **Lanes and geometry.** Lanes `attn` (the attention or GDN block output) and `mlp` (the MoE output) on each of the
-  40 layers, cut before the hyper-connection inject. `direction_dim` 2,048. The sidecar format is
-  `ablate-direction-v2`, unchanged.
+  40 layers, cut before the hyper-connection inject. direction 2,048 wide. The sidecar format is
+  the common one ([docs/ablate.md](../ablate.md#the-sidecar-file)), unchanged.
 - **The cut is fused into the inject today** (`hyper_connection_cut_inject`, `moe_combine_cut_inject`). A cut lane
   removes the direction from what all four streams receive.
 - **Refusals.** Refused with `--lossless`, as everywhere. Drafters are not cut.
@@ -1776,8 +1786,16 @@ Follows `docs/maintainer/op-development.md`:
   - Turn scores go into the prefix cache file's family bytes. `/v1/score` takes
     `hidden_states_position: last_user_end` for fitting. `/v1/score` itself is not gated on the 35B.
   - `tools/ablate` fits the gate for `qwen4_moe_text`: default rows 15-35, not measured.
-  - Refused on Flash-Next (its template puts tool results in user messages), with `--lossless`, without `--ablate` and
-    without a gate.
+  - Flash-Next (2026-12-09): the same Program code. Its template renders tool results as a user message of
+    `<tool_response>` blocks, so the turn scan (`models/ablate/turns.h`, shared with the Qwen3.8-27B) skips a user
+    message holding that token (an added token the frontend never matches inside message text). An undecided lane keeps
+    the layer walk: each chunk's batch captures its probe columns into its slice of the probe buffer, a span holds at
+    most 64 of them (walk_span_end), a probing group runs the full last layer (no K/V-only form: the last row is the
+    MoE input), and walk_step reads the gate once the span is enqueued, before its routes and anything sampled. A cut
+    restarts as after a chunk-major call; it discards the span's work after the deciding chunk (at most 65,536
+    tokens), where ending spans at each unread end would re-stream the offloaded experts for every undecided prompt.
+    Default gate rows 18-42 (the proportion), not measured.
+  - Refused with `--lossless`, without `--ablate` and without a gate.
 - **Tests**: `infernix_qwen4_dynamic_ablation_test` (host) and `infernix_direction_cut_test`'s lane switch at
   2,048 (stock columns equal the plain injects' bits, cut columns the cuts'). `infernix_qwen4_dynamic_ablation_real_test`
   covers stock and cut requests against the no-sidecar and always-on runs on the reproducible route, beside each
@@ -1811,11 +1829,11 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 8a | Expert activations by the owner's rule per route class (§9.4; A16 prompts and decode on both artifacts since 2026-12-05). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales, in prompt calls since 2026-12-05; decode and verification stay A16). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-05): A16 on both artifacts** (BF16 tensor cores with FP32 sums; the owner moved the bit-exact artifact, then Dense8, whose dense prompt projections take `q8-dual-int8`'s 16-bit limbs). **2026-12-06: both NVFP4 artifacts' prompt experts on three A4 terms** (`expert-a4-residual-3`, registered by the owner's rule: on Dense8 KL 0.019360 against the 16-bit route's 0.019344 from the lossless route, prompts +7.43 % at ~8K tokens, level at ~300; on the bit-exact artifact +7.72 % at ~8K; §9.4; `expert-a4-residual-3h2` an opt-in); the A4 routes take prompt calls only. The two-term FP4 route (`expert-a4-residual`, Dense8's default from 2026-12-04 to 2026-12-05) is `--a8-activations`' on both: on the bit-exact artifact +13.6 % / +12.8 % there with the BF16 tiles of 2026-12-05 (bit-exact default pp4096 18,734-18,741, pp16384 18,240-18,264, +59.8 % / +58.0 % over the runtime-shape mixers); Dense8: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` (2026-12-05): both artifacts' experts' prompt calls on two A4 terms, and Dense8's wide Q8 dense projections of prompt calls on int8 tensor cores, one int8 code per value under a power-of-two scale per 32; the experts' int8 W4A8 kernels are not used (qualified at Flash-Next's width only and slower here); the launcher offers it for both artifacts. **Dense prompt projections (2026-12-05): `q8-dual-int8` registered on Dense8** (two int8 limbs per value, a 16-bit fixed point per 32 values on int8 tensor cores; more precise than the BF16 route and prompts +2.4-3.6 %) | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
 | 9 | `--spec auto / mtp / dflash2 / off`, `--draft-tokens N / auto`, `--spec-min-p` | build (calibration, auto choice) | `spec_auto` startup test; B3 |
 | 10 | `--spec dflash` (v1), `--spec dspine` | N/A: no DFlash v1 or DSpine drafter exists for Qwen4 (built when one exists) | – |
-| 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | build in P3, after tracing trees through QSA | `dflash2_tree_greedy_real` on the 35B |
+| 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | built 2026-12-07: DFlash2 trees in one-request rounds as path rows, since QSA has no tree form ([tree verification](tree-verification.md#qwen4-dflash2-trees)), each shape's verification a CUDA Graph captured at startup on resident experts; offloaded experts verify at most 8 columns a tree round, uncaptured (2026-12-08: Flash-Next's 16-column trees failed the tree test's quality bounds, 7.2 nats against the chains' 3.2; its dense routes are column-invariant only up to 8 columns); `--draft-tree-nodes auto` gives each tree what its branches hold in those columns; MTP trees refused (leaves only, each a whole path row) | `infernix_qwen4_ngram_tree_real_test` with `INFERNIX_QWEN4_DFLASH2` |
 | 12 | N-gram copy proposals incl. `auto` | build `auto` by measurement | `ngram_*_real` |
 | 13 | `--lm-head-draft` | build (Q4 proposal head at K 2,048) | proposal-head test; acceptance unchanged in output |
 | 14 | Decode screen (screened full head), `--screen-heads` | built (written 2026-12-04, measured 2026-12-05): the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (registered on Dense8 since 2026-12-05: greedy decode -1.5 % at one lane and -3 % at eight, the same tokens, model-quality.md §6.7; elsewhere it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Measured against the unscreened heads on Dense8 (above) | `screened_head` op test at both widths; drafting A/B |
-| 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
+| 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, a direction 2,048 wide) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
 | 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | reuse (owner, 2026-12-05): Infernix's parser, as for the other Qwen models; `--tolerant-tool-calls on|off` means what it means there, on for this model by default for now. A port of the release's `qwen4_detector.py` read the calls with `off` from 2026-12-04 (never in a release) and is removed: the release's reading is a parity check, its differences listed (serving.md) | `infernix_qwen4_tool_calls_test`: Infernix's parser (strict, tolerant, constrained) against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |

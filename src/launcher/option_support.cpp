@@ -67,12 +67,12 @@ constexpr std::array kRules = {
     Rule{"--context-cost-presets", kQwen},  // Inkling's prefix cache has no cost model
     // Speculative decoding.
     Rule{"--draft-model", kFlash | kDense | kInkling}, // DFlash2 companions (Flash-Next, Inkling 2), DSpine (dense)
-    Rule{"--draft-tree-nodes", kQwen35},    // Flash-Next verifies neural drafts as chains and refuses it
-    Rule{"--draft-tree-paths", kQwen},      // Flash-Next: its n-gram trees' paths
+    // Qwen4 (Flash-Next and Qwen4-35B-A3B: 16 columns a tree round with the experts in VRAM, 8 offloaded) and Inkling
+    // 2: DFlash2 trees in one-row rounds, their paths at most 3.
+    Rule{"--draft-tree-nodes", kQwen | kInkling},
+    Rule{"--draft-tree-paths", kQwen | kInkling},
     Rule{"--spec-min-p", kQwen},
-    Rule{"--ngram-draft-tokens", kQwen},    // Inkling refuses n-gram drafting
-    Rule{"--ngram-min-match", kQwen},
-    Rule{"--ngram-tree-nodes", kQwen},
+    Rule{"--ngram-tree-nodes", kQwen | kInkling},
     Rule{"--ngram-archive-mib", kQwen35},   // Flash-Next refuses the archive
     Rule{"--ngram-session-mib", kQwen35},
     Rule{"--ngram-native-sessions", kQwen35},
@@ -157,9 +157,12 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // The refusal gate runs on Inkling 2 and Qwen4-35B-A3B; the other models refuse --dynamic-ablation on
-    // (model_instance.cpp, qwen4_instance.cpp), and off is every model's default.
-    if (flag == "--dynamic-ablation") { return kind == ModelKind::Inkling2 || model.model_type == "qwen4_moe_text"; }
+    // The refusal gate runs on Inkling 2, the dense Qwen3.8-27B and the Qwen4 family (Qwen4-35B-A3B,
+    // Qwen3.8-Flash-Next); the Qwen3.5 MoE models refuse --dynamic-ablation on (model_instance.cpp), and off is every
+    // model's default.
+    if (flag == "--dynamic-ablation") {
+        return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext || kind == ModelKind::Qwen35Dense;
+    }
     // The Qwen4 family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
     // low-rank updates are not implemented, are refused (qwen4::read_loop_adapter).
     if (kind == ModelKind::FlashNext &&

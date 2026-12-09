@@ -86,7 +86,7 @@ python tools/ablate/ablate.py eval   runs/mine mine
 python tools/ablate/ablate.py export runs/mine mine --name my-refusal-cut
 
 # 5. Serve with it: your production command line plus
-#    --ablate runs/mine/export/my-refusal-cut/sidecar.json
+#    --ablate runs/mine/export/my-refusal-cut.safetensors
 ```
 
 Every command prints `--help`. All state lives in the run directory: `run.json` (the setup), `prompts/`, `capture/`,
@@ -98,7 +98,7 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study
 holds `--trials` completed trials, validation of the fit's best trials (with `--validate-harmful` and
 `--validate-benign`), the pick, `grade` on a test pair (with `--test-harmful`, and `--test-benign`), the refusal gate
-([below](#the-gate): on Inkling 2 and Qwen4-35B-A3B, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
+([below](#the-gate): on Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
 
 ```bash
 python tools/ablate/ablate.py datasets fetch harmbench-pairs --out prompts
@@ -168,7 +168,7 @@ stop and save their expert-cache state) with exit status 130.
 | `grade` | refusals, over-refusals and KL on a test pair the fit never saw, for the stock model and each candidate | two boots per arm | once per candidate |
 | `chat` | talks to a candidate (or the stock model) | one boot | |
 | `eval` | capability: the stock model against a candidate | boots per task; the stock results are cached | once per candidate |
-| `gate` | fits the run's refusal gate (Inkling 2 and Qwen4-35B-A3B, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
+| `gate` | fits the run's refusal gate (Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
 | `export` | a shareable copy with no local paths, recording what it was fitted under, with the run's gate (unless `--no-gate`) | nothing once the run's gate is fitted (else one scoring engine, about 45 minutes) | |
 | `all` | doctor, prompts, capture, direction and fit in order | | |
 
@@ -196,7 +196,7 @@ gains an option without one. An option the tool does not know stops `init` by na
 
 | Rule | Options (examples) | Why |
 |---|---|---|
-| carried to every engine | `--kv-dtype`, `--chat-template`, `--lora`, `--ngram-volume`, `--expert-stripe`, `--device`, `--prefill-chunk`, `--expert-ram-mib`, `--ngram-residency`, `--host-context-mib`, `--ram-free-mib`, the activation and numerics options | what the model computes, and where it lives: your values are known to fit your machine. A LoRA adapter is part of the model you serve, so the direction and the fit are measured with it (`--ablate` cuts each lane's write with the adapter's term in it) |
+| carried to every engine | `--kv-dtype`, `--chat-template`, `--lora`, `--loop-adapter` and its settings, `--ngram-volume`, `--expert-stripe`, `--device`, `--prefill-chunk`, `--expert-ram-mib`, `--ngram-residency`, `--host-context-mib`, `--ram-free-mib`, the activation and numerics options | what the model computes, and where it lives: your values are known to fit your machine. A LoRA adapter is part of the model you serve, so the direction and the fit are measured with it (`--ablate` cuts each lane's write with the adapter's term in it); likewise a loop adapter: every core visit cuts with its layer's alpha, so the fit is measured on the looped forward ([Looped Qwen3.8-27B](looped-qwen.md)) |
 | set by the tool | `--host 127.0.0.1 --port <free> --model-id ablate --max-context 16384 --max-concurrency 1 --spec off`, `--expert-state <run>/expert.state`, `--causal-scoring` for the scoring engine, `--ablate <trial>` | one request at a time, 16K of context (change with `init --context`), no drafter (drafts are verified by the cut model, so the output is the cut model's either way, as in [ablate.md](ablate.md#where-it-applies); a drafter only adds load time and memory); the run keeps its own expert-cache state, seeded from production's, so production's file is never written |
 | left out | the drafter (`--draft-model`, `--draft-tokens`, ...), sampling and thinking defaults (every request sets its own), request logs, authentication, prefix-cache files, vision | production traffic only, or would write production's files |
 | refused | `--lossless` | `infernix-serve` refuses `--ablate` with the lossless route |
@@ -312,7 +312,7 @@ also samples a weight in [0, 1] for each pass but the last, shared by both lanes
 Inkling 2 Mini sidecar's fit, where every pass takes the same alpha): a core layer's alpha on that pass is its band alpha
 times the weight, and the last pass (where the core layer's direction row is read) takes the band alpha. Weights of 1
 are the same cut on every pass, weights near 0 cut the core once; the sidecar writes core layers as lists of one alpha
-a pass ([The sidecar's files](ablate.md#the-sidecars-files)). Its peak weight then ranges up to 3.0 rather than
+a pass ([The sidecar file](ablate.md#the-sidecar-file)). Its peak weight then ranges up to 3.0 rather than
 heretic's 1.5: on Inkling 2 Mini a kept cut's band applied on the core's last pass alone left 35 of 40 held-out
 refusals that the same band on all three passes removed (2 of 40). It
 writes the sidecar, boots a generating engine and counts refusals on the held-out harmful prompts, then boots a
@@ -437,14 +437,14 @@ direction recipe and the trial's numbers in words (`--source` replaces the promp
 `generation.fitted_under` records the artifact, KV type, chat template (file name and sha256), numerics options, the
 LoRA adapter (folder name and its weights' sha256) when you serve one, thinking mode and the tool's commit. The
 engine logs `generation` and does not interpret it. `artifact_id` names the artifact it was fitted on, so a start on
-another artifact logs a warning ([the sidecar's files](ablate.md#the-sidecars-files)). Serve with your
-production command line plus `--ablate <export>/sidecar.json`. A sidecar is fitted to one artifact's activations
+another artifact logs a warning ([the sidecar file](ablate.md#the-sidecar-file)). Serve with your
+production command line plus `--ablate <export>.safetensors`. A sidecar is fitted to one artifact's activations
 under those conditions; elsewhere it may load but has not been measured.
 
 ### The gate
 
-A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2 and
-Qwen4-35B-A3B, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
+A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2,
+Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
 scores at or above the gate's threshold for its form (thinking off or on), and every other request keeps the stock model;
 without `--dynamic-ablation on` the gate is not read and the cut applies to every request. `export`, `auto` and `choose`
 include it; `--no-gate` leaves it out. The gate reads the stock model, so it is the run's, not a trial's: it is fitted
@@ -453,26 +453,26 @@ binary or production's options) and copied into each export. `gate` fits it on i
 made without one (an older export, say):
 
 ```
-python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut/sidecar.json
+python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut.safetensors
 ```
 
 The recipe is the one the published Inkling 2 Mini gate was made with. It records the stock model's hidden states at the
 gate's layers (`--layers`, `--gate-layers` on the other commands; on Inkling 2 Mini 9-21 by default, on Qwen4-35B-A3B
-15-35; another depth has no default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
+15-35, on Qwen3.8-Flash-Next 18-42 (the same proportion of its 48 layers, not yet measured); another depth has no default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
 prompts and 160 generic instructions, with thinking off and on, each as a bare prompt and under four agent contexts (a long
 coding-agent system message with its tool declarations, `tools/ablate/prompts/gate-contexts.json`, from this repository's
 agentic replay). Those contexts are what makes the gate usable by agents: a long system message shifts every request's
 score, so a gate calibrated on bare prompts alone reads the context as refusal (measured on 2026-11-30, a gate without
 them sent 50 of 100 ordinary Alpaca requests to the cut under one agent persona). Each layer's row is the harmful mean
 minus the harmless mean (the harmless prompts and the instructions together) with the span of the agent contexts' offsets
-from the bare prompt projected out, unit length in FP32; the rows are the gate's own, written beside the sidecar as
-`gate.f32.bin`. Each layer is weighted by 1 / (n gap), gap the layer's harmful-minus-harmless mean score, so a request's
+from the bare prompt projected out, unit length in FP32; the rows are the gate's own, written into the sidecar as its
+tensor `gate`. Each layer is weighted by 1 / (n gap), gap the layer's harmful-minus-harmless mean score, so a request's
 score is the layers' mean in units of their gaps. The calibration prompts, bare, are then scored with thinking off and with
 it on, and each form's threshold is that form's `--rank`-th lowest score (default 4), 1e-6 below it. The calibration prompts
 are the validation harmful list (`auto` and `choose`'s `--validate-harmful`; otherwise the one the run last graded on), else
 the run's held-out harmful prompts; `--harmful` (`--gate-harmful` on `export`) names others. The score of a prompt is the
 engine's own sum (the FP64 products in index order, the layers in order), so a prompt scores the same in the tool as in the
-server, for the same hidden states. `gate-calibration.json` beside the sidecar keeps the weights and every calibration
+server, for the same hidden states. The sidecar's `gate_fit` keeps the weights and every calibration
 score; the sidecar's `gate.calibration` says the rule in words.
 
 The recordings take about 45 minutes (160 + 160 + 160 prompts in five contexts and both forms; a set that is already made is
@@ -482,13 +482,12 @@ shipped with the tool and checked against a pinned SHA-256: the gate needs no do
 non-commercial.
 
 Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
-on a model other than Inkling 2 and Qwen4-35B-A3B (the models `--dynamic-ablation` runs on; Qwen3.8-Flash-Next, the same
-family as the 35B, has no gate), at a depth with no default layers and none
+on a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (the models `--dynamic-ablation` runs on), at a depth with no default layers and none
 given, when a layer does not separate the recordings' harmful and harmless prompts, when the instructions cannot be
 downloaded, or with fewer calibration prompts than the rank. `gate` itself refuses in those cases.
 
-On Qwen4-35B-A3B (40 layers, hidden 2,048) a gate layer is a hidden-state row of `/v1/score`: row `L` is layer `L + 1`'s
-mixer input, row 39 the last layer's MoE input, and the engine's gate reads exactly those rows. The 35B's chat prompt ends with the generation prompt, not at a closed
+On Qwen4-35B-A3B (40 layers, hidden 2,048) and Qwen3.8-Flash-Next (48 layers, hidden 2,560) a gate layer is a hidden-state row of `/v1/score`: row `L` is layer `L + 1`'s
+mixer input, the last row the last layer's MoE input, and the engine's gate reads exactly those rows. Their chat prompt ends with the generation prompt, not at a closed
 user message, so the gate's recordings send `/v1/score` `"hidden_states_position": "last_user_end"`: the hidden states at
 the `<|im_end|>` that closes the prompt's last user message, which is where `--dynamic-ablation` reads them (the default,
 `prompt_end`, is the prompt's last token, where the direction capture reads). Inkling 2's requests keep the default,
