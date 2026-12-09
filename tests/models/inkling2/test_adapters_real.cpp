@@ -20,8 +20,9 @@
 //     table warm or empty); a multi-layer gate's score is its weighted sum; each thinking form takes its own threshold;
 //     templated /v1/score windows gated, ungated, raw ones stock; a conversation stays cut from the first user turn
 //     that fires (table empty or warm); refusals by name. A request's `ablation` off on a prompt the gate cuts is the
-//     run without --ablate, on on one it leaves the always-on cut's, with no decision reported and the table untouched. With the nonzero adapter beside the sidecar, an ungated reply
-//     is the adapter run's and a gated one the adapter's with the always-on cut.
+//     run without --ablate, on on one it leaves the always-on cut's, with no decision reported and the table
+//     untouched. With the nonzero adapter beside the sidecar, an ungated reply is the adapter run's and a gated one the
+//     adapter's with the always-on cut.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
