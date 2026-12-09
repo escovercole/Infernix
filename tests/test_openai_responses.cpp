@@ -231,6 +231,18 @@ int test_budgets_and_nonsemantic_hints() {
                           "loop_passes " + bad.dump() + " was accepted");
     }
 
+    // ablation: both allowlists take it (create and input_tokens); on reaches the Engine; a bad value is refused.
+    Json ablated        = base;
+    ablated["ablation"] = "on";
+    failures += check(parse_openai_responses_create_request(ablated, limits()).prompt.generation.ablation ==
+                          infernix::AblationRequest::On,
+                      "ablation on did not reach the Engine");
+    (void)parse_openai_responses_input_tokens_request(ablated, limits());
+    ablated["ablation"] = "sometimes";
+    failures += check(api_error([&] { (void)parse_openai_responses_create_request(ablated, limits()); }).param ==
+                          "ablation",
+                      "ablation \"sometimes\" was accepted");
+
     Json hints = base;
     hints.update({{"background", false},
                   {"client_metadata", Json{{"session_id", "session-1"}, {"trace", Json::array()}}},

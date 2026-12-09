@@ -1181,7 +1181,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
-    summary.dynamic_ablation = options.dynamic_ablation;
+    summary.dynamic_ablation     = options.dynamic_ablation;
+    summary.per_request_ablation = options.dynamic_ablation; // the gated Program cuts or keeps one request at planning
 
     ModelMetadata metadata;
     metadata.model_id       = instance->model->info().name;

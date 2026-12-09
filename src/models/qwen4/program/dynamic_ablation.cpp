@@ -91,8 +91,20 @@ void ProgramImpl::ablation_plan(BasePlanImpl& base, const qwen3_5::PreparedPromp
                                 const runtime::ResolvedExecutionOptions& options) {
     AblationGate& g = base.ablation;
     g               = AblationGate{};
+    if (gate_ == nullptr || options.background) { return; }
+    // A request that names its ablation is cut from its first token, or runs stock, whatever its prompt: the decision is
+    // the client's, so the table is neither read nor written (a later auto request of the conversation is gated as it
+    // would have been).
+    if (options.ablation != AblationRequest::Auto) {
+        g.forced = true;
+        if (options.ablation == AblationRequest::On) {
+            g.state      = AblationGate::State::Cut;
+            g.cut_prompt = cut_prompt(prompt);
+        }
+        return;
+    }
     // Raw tokens and the Engine's next-turn history pass run stock (the gate reads templated prompts only).
-    if (gate_ == nullptr || options.background || !options.templated_thinking) { return; }
+    if (!options.templated_thinking) { return; }
     static_cast<ablate::RequestGate&>(g) =
         ablate::plan_request_gate(gate_turns(prompt), *options.templated_thinking, *gate_, gate_table_);
     if (g.cut()) { g.cut_prompt = cut_prompt(prompt); }
@@ -347,7 +359,7 @@ std::uint32_t ProgramImpl::ablation_recut(Lane& lane, std::int32_t begin, std::i
 }
 
 std::optional<AblationGateDecision> ProgramImpl::ablation_decision(const Lane& lane) const {
-    if (gate_ == nullptr) { return std::nullopt; }
+    if (gate_ == nullptr || lane.ablation.forced) { return std::nullopt; }
     return ablate::gate_decision(lane.ablation, *gate_);
 }
 

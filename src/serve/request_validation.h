@@ -27,6 +27,9 @@ std::optional<int> optional_int(const RequestJson& object, const char* key);
 // Every generation route: `loop_passes`, the request's loop depth on a model with a loop adapter (1 .. 8 here; the
 // Engine refuses one above its --loop-passes). Absent or null leaves the server's depth.
 void parse_loop_passes(const RequestJson& body, GenerationRequest& request);
+// Every generation route: `ablation`, "auto", "on" or "off" (infernix::AblationRequest); absent or null is auto.
+// Whether the server can honour on and off is GenerationService's check (require_ablation_available).
+[[nodiscard]] infernix::AblationRequest parse_ablation(const RequestJson& body);
 std::optional<double> optional_number(const RequestJson& object, const char* key);
 bool optional_bool(const RequestJson& object, const char* key, bool fallback);
 enum class JsonFormatProtocol { Chat, Responses, Anthropic };

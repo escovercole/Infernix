@@ -100,6 +100,9 @@ struct BasePlanImpl {
     bool gate_cut           = false; // ... and the decision (block_hashes/extras are then the cut's)
     std::optional<std::uint32_t> gate_trigger; // ... the first turn at the threshold (none: an entry before it is gone)
     bool gate_thinking      = true;  // the request's form for the thresholds (PreparedPromptData::gate_thinking)
+    // The request's `ablation` on or off decided it (gate_decided, gate_cut): no turn read, the table neither read nor
+    // written, and no decision reported.
+    bool gate_forced        = false;
 };
 
 // A snapshot source quoted for an admission (Program::hybrid_sources): its snapshot, frontier and anchor path.
@@ -802,7 +805,17 @@ public:
         // --dynamic-ablation: the gate reads the end of every user message (tool results, an assistant prefill or the
         // answer's opener are not the user's): one that reaches the threshold keeps the conversation cut. The turns a
         // recent request probed (the table) decide without a probe: all of them, or one of them at the threshold.
-        if (gate_ != nullptr && data->gateable) {
+        if (gate_ != nullptr && options.ablation != AblationRequest::Auto) {
+            // A request that names its ablation is cut from its first token, or runs stock, whatever its prompt: the
+            // decision is the client's, so a later auto request of the conversation is gated as it would have been.
+            base->gate_forced  = true;
+            base->gate_decided = true;
+            base->gate_cut     = options.ablation == AblationRequest::On;
+            if (base->gate_cut && base->reuse) {
+                base->block_extras = cut_extras(base->block_extras, n);
+                base->block_hashes = runtime::prefix_cache::block_lookup_hashes(base->tokens, base->block_extras);
+            }
+        } else if (gate_ != nullptr && data->gateable) {
             base->gate_thinking = data->gate_thinking;
             base->gate_turns    = gate_turns(base->tokens, n, data->image_prefix_keys, base->images.get());
             if (!base->gate_turns.empty()) {
@@ -1202,8 +1215,8 @@ public:
             lane.gate_pending      = {b.gate_turns.begin() + static_cast<std::ptrdiff_t>(b.gate_first), b.gate_turns.end()};
             lane.gate_probed_turns = b.gate_first;
             lane.gate_trigger      = b.gate_trigger;
-            lane.gate_decided      = b.gate_decided;
-            if (b.gate_decided) { // the table decided it: no probe
+            lane.gate_decided      = b.gate_decided && !b.gate_forced; // a forced request reports no decision
+            if (b.gate_decided) { // the table, or the request's `ablation`, decided it: no probe
                 lane.gate           = b.gate_cut ? Lane::Gate::Cut : Lane::Gate::Stock;
                 lane.gate_recompute = b.gate_cut; // its prefill is the cut's (AblationGateDecision::cut_prefill_tokens)
                 lane.gate_pending.clear();

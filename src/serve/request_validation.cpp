@@ -201,6 +201,18 @@ void parse_loop_passes(const RequestJson& body, GenerationRequest& request) {
     request.loop_passes = static_cast<std::uint32_t>(value.get<std::int64_t>());
 }
 
+infernix::AblationRequest parse_ablation(const RequestJson& body) {
+    if (!body.contains("ablation") || body.at("ablation").is_null()) { return infernix::AblationRequest::Auto; }
+    const RequestJson& value = body.at("ablation");
+    if (value.is_string()) {
+        const std::string& text = value.get_ref<const std::string&>();
+        if (text == "auto") { return infernix::AblationRequest::Auto; }
+        if (text == "on") { return infernix::AblationRequest::On; }
+        if (text == "off") { return infernix::AblationRequest::Off; }
+    }
+    bad_request("ablation must be \"auto\", \"on\" or \"off\"", "ablation");
+}
+
 [[noreturn]] void bad_request(std::string message, std::string param, std::string code) {
     ApiError error;
     error.status  = 400;

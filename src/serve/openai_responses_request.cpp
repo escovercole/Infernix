@@ -1552,6 +1552,7 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     out.prompt.generation.tool_choice.parallel &= out.parallel_tool_calls;
     parse_reasoning(body, out.prompt);
     parse_loop_passes(body, out.prompt.generation);
+    out.prompt.generation.ablation = parse_ablation(body);
     parse_text(body, out.prompt.generation);
     parse_truncation(body);
     parse_preserve_thinking(body, out.prompt);
@@ -1601,7 +1602,8 @@ void reject_unsupported_platform_fields(const Json& body) {
 }
 
 void validate_common_top_level(const Json& body, bool create) {
-    static const std::unordered_set<std::string> create_fields = {"background",
+    static const std::unordered_set<std::string> create_fields = {"ablation",
+                                                                  "background",
                                                                   "structured_outputs",
                                                                   "chat_template_kwargs",
                                                                   "client_metadata",
@@ -1641,7 +1643,8 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "top_p",
                                                                   "truncation",
                                                                   "user"};
-    static const std::unordered_set<std::string> count_fields  = {"chat_template_kwargs",
+    static const std::unordered_set<std::string> count_fields  = {"ablation",
+                                                                  "chat_template_kwargs",
                                                                   "conversation",
                                                                   "input",
                                                                   "instructions",

@@ -111,6 +111,9 @@ using GateTurn = ablate::GateTurn;
 // request is cut.
 struct AblationGate : ablate::RequestGate {
     std::shared_ptr<const qwen3_5::PreparedPromptData> cut_prompt;
+    // The request's `ablation` on or off (ResolvedExecutionOptions::ablation) decided it: Cut or Off from planning, no
+    // turn read, the table neither read nor written, and no decision reported (ablation_decision).
+    bool forced = false;
 };
 
 struct BasePlanImpl {

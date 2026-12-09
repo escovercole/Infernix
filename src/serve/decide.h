@@ -99,6 +99,8 @@ struct DecideRequest {
     // OpenAI content parts: evidence that may include images.
     std::vector<ContentPart> parts;
     std::vector<DecideQuestion> questions;
+    // The body's `ablation` (parse_ablation), for every question.
+    infernix::AblationRequest ablation = infernix::AblationRequest::Auto;
 
     [[nodiscard]] bool has_parts() const noexcept { return !parts.empty(); }
 };

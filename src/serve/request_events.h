@@ -36,6 +36,7 @@ struct RequestLogContext {
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
+    infernix::AblationRequest ablation = infernix::AblationRequest::Auto; // the request's `ablation`
     // Chat Completions: its assistant messages that arrived without reasoning, and those restored
     // (serve/reasoning_store.h); unset on the other protocols.
     std::optional<ReasoningRestore> reasoning;

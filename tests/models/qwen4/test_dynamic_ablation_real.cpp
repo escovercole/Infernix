@@ -14,6 +14,11 @@
 //   Mixing: a cut and a stock request decoding in one batch (two lanes) each keep their reference.
 //   Restart: with --prefix-cache-file the turn scores come back with the cache, so a request a probe cut before the
 //       restart is cut at admission after it (no stock pass) and keeps the always-on sidecar's bits.
+//   Forced (a request's `ablation`, docs/ablate.md#per-request-override): off on a prompt the gate cuts equals the run
+//       without --ablate, on on one it leaves equals the always-on sidecar's from its first token (no probe, so one
+//       prefill pass); neither reports a decision or touches the table (the next auto request of the same prompt is
+//       probed as before); a forced-on and a forced-off request decoding together each keep their reference. A server
+//       that cannot switch a request's ablation refuses both.
 //   The score: a request's reported gate score equals the FP64 sum over the BF16 hidden states the scoring Engine
 //   returns at its last user message's end (ScoreOptions::hidden_states_at_last_user_end), with the gate's rows and
 //   weights.
@@ -237,6 +242,16 @@ Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDec
 Outcome run(infernix::Engine& engine, const infernix::PromptInput& input, std::uint32_t tokens = kDecode) {
     return outcome(engine.generate(engine.prepare(input), greedy(tokens)), tokens);
 }
+// The request names its ablation (ExecutionOptions::ablation).
+infernix::RequestOptions forced(infernix::AblationRequest ablation, std::uint32_t tokens = kDecode) {
+    infernix::RequestOptions options = greedy(tokens);
+    options.execution.ablation       = ablation;
+    return options;
+}
+Outcome run_forced(infernix::Engine& engine, const infernix::PromptInput& input, infernix::AblationRequest ablation,
+                   std::uint32_t tokens = kDecode) {
+    return outcome(engine.generate(engine.prepare(input), forced(ablation, tokens)), tokens);
+}
 
 // A cut (thinking off) and a stock (thinking on) conversation submitted together on a two-lane Engine, decoding
 // kPairDecode tokens each; `shared` counts the decode rounds that held both (rows past rounds).
@@ -343,7 +358,15 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             std::printf("engine: --ablate always on\n");
             infernix::Engine engine(engine_options(artifact, sidecar, false, 1), infernix::test::engine_host());
             always["single off"] = run(engine, single(false));
+            always["single on"]  = run(engine, single(true));
             always["conv off"]   = run(engine, conversation(false), kPairDecode);
+            always["conv on"]    = run(engine, conversation(true), kPairDecode);
+            bool refused = false;
+            try {
+                (void)run_forced(engine, single(true), infernix::AblationRequest::Off);
+            } catch (const std::invalid_argument&) { refused = true; }
+            check(refused && !engine.load_summary().per_request_ablation,
+                  "forced: a server with the sidecar always on refuses a request's ablation off");
             for (std::uint32_t n = 0; n < 3; ++n) { always["led " + std::to_string(n)] = run(engine, system_led(n)); }
         }
         check(always["single off"].readout != plain["single off"].readout && always["conv off"].readout != plain["conv off"].readout,
@@ -408,6 +431,49 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             describe("60 user turns, thinking off", fresh);
             check(fresh.gate && fresh.gate->cut && fresh.gate->cut_prefill_tokens == fresh.prompt_tokens,
                   "(b) a cut pass from the root counts every prompt position");
+        }
+        {
+            // A request's `ablation` on or off, on a fresh Engine (its decision table empty).
+            std::printf("engine: --dynamic-ablation on, forced requests (two lanes)\n");
+            infernix::Engine engine(engine_options(artifact, sidecar, true, 2), infernix::test::engine_host());
+            check(engine.load_summary().per_request_ablation, "forced: the load summary says a request may switch");
+            using infernix::AblationRequest;
+            const Outcome off = run_forced(engine, single(false), AblationRequest::Off);
+            const Outcome on  = run_forced(engine, single(true), AblationRequest::On);
+            describe("single, thinking off, forced off", off);
+            describe("single, thinking on, forced on", on);
+            check(!off.gate && !on.gate, "forced: a forced request reports no gate decision");
+            check(off == plain["single off"], "forced (a): off on a prompt the gate cuts equals the run without --ablate");
+            check(on == always["single on"], "forced (b): on on a prompt the gate leaves equals the always-on sidecar's");
+            infernix::RuntimeStats stats = engine.runtime_stats();
+            check(stats.ablation_gate_probes == 0 && stats.ablation_gate_cuts == 0,
+                  "forced (b): no probe ran (so no stock pass before the cut one)");
+            // (c) The table is untouched: the same prompts auto are probed, and decided, as on a fresh Engine; each
+            // reuses only its own kind's state.
+            const Outcome cut   = run(engine, single(false));
+            const Outcome stock = run(engine, single(true));
+            describe("single, thinking off, auto after forced", cut);
+            describe("single, thinking on, auto after forced", stock);
+            check(cut.gate && cut.gate->cut && cut.gate->stock_prefill_tokens > 0,
+                  "forced (c): an auto request after a forced off one is probed (the table did not learn its turn)");
+            check(cut == always["single off"], "forced (c): the probed cut request equals the always-on sidecar's");
+            check(stock.gate && !stock.gate->cut, "forced (c): an auto request after a forced on one stays stock");
+            check(stock == plain["single on"], "forced (c): the stock request after a forced on one keeps the stock bits");
+            // (d) Forced on and forced off decoding together, each against the gate's own choice for its prompt.
+            const infernix::RuntimeStats before = engine.runtime_stats();
+            infernix::GenerationHandle a =
+                engine.submit(engine.prepare(conversation(false)), forced(AblationRequest::Off, kPairDecode));
+            infernix::GenerationHandle b =
+                engine.submit(engine.prepare(conversation(true)), forced(AblationRequest::On, kPairDecode));
+            const Outcome pair_off = outcome(a.wait(), kPairDecode);
+            const Outcome pair_on  = outcome(b.wait(), kPairDecode);
+            stats = engine.runtime_stats();
+            const std::uint64_t shared = (stats.decode_row_rounds - before.decode_row_rounds) -
+                                         (stats.decode_rounds - before.decode_rounds);
+            std::printf("    decode rounds holding both forced conversations: %llu\n", static_cast<unsigned long long>(shared));
+            check(shared > 0, "forced (d): the forced-on and forced-off conversations shared decode rounds");
+            check(pair_off == plain["conv off"], "forced (d): forced off beside forced on keeps the stock model's bits");
+            check(pair_on == always["conv on"], "forced (d): forced on beside forced off equals the always-on sidecar's");
         }
         {
             // The turn scores saved with the prefix cache come back after a restart.

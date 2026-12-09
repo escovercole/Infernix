@@ -303,6 +303,8 @@ struct GenerationRequest {
     std::optional<RequestedReasoningEffort> reasoning_effort;
     // The loop depth the request names (loop_passes, infernix::PromptOptions::loop_passes); unset => the server's.
     std::optional<std::uint32_t> loop_passes;
+    // The request's `ablation` field (infernix::ExecutionOptions::ablation); Auto when absent.
+    infernix::AblationRequest ablation = infernix::AblationRequest::Auto;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     infernix::PromptContinuationMode continuation = infernix::PromptContinuationMode::NewAssistantTurn;

@@ -38,6 +38,7 @@ GenerationRequest question_request(const DecideRequest& request, const DecideQue
     generation.open_answer = true;
     // Queued first, on a decision lane when one is reserved (--decision-lanes).
     generation.decision = true;
+    generation.ablation = request.ablation;
     // Greedy and penalty-free: penalties would push a repeated digit away from the answer.
     generation.sampling.temperature       = 0.0;
     generation.sampling.presence_penalty  = 0.0;

@@ -272,6 +272,10 @@ Json request_json(const RequestLogContext& context) {
                 {"preserve_thinking",
                  context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
+                // The request's `ablation` "on" or "off"; null for auto (the server's behaviour, ablation_gate).
+                {"ablation_request", context.ablation == infernix::AblationRequest::Auto
+                                         ? Json(nullptr)
+                                         : Json(std::string(infernix::ablation_request_name(context.ablation)))},
                 {"reasoning_missing", reasoning_counts_json(context.reasoning, false)},
                 {"reasoning_restored", reasoning_counts_json(context.reasoning, true)},
                 {"sampling", sampler_json(context.sampling)},

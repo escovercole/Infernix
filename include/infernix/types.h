@@ -1177,6 +1177,21 @@ struct ConstrainedDraw {
     std::vector<float> logits;
 };
 
+// A request's own ablation choice (its `ablation` field; docs/ablate.md#per-request-override). Auto: the server's
+// configured behaviour. On and Off need an Engine whose Program can switch one request's cut
+// (LoadSummary::per_request_ablation, --dynamic-ablation on): On cuts from the first token, Off runs stock, and neither
+// reads or writes the gate's score table.
+enum class AblationRequest : std::uint8_t { Auto, On, Off };
+
+[[nodiscard]] constexpr std::string_view ablation_request_name(AblationRequest request) noexcept {
+    switch (request) {
+    case AblationRequest::On: return "on";
+    case AblationRequest::Off: return "off";
+    case AblationRequest::Auto: break;
+    }
+    return "auto";
+}
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
@@ -1192,6 +1207,7 @@ struct ExecutionOptions {
     // resource pressure only when no other request can be and, on the Qwen3.5 family, publishes no
     // endpoint snapshot into the prefix cache (its prompt blocks and taps are published as usual).
     bool decision = false;
+    AblationRequest ablation = AblationRequest::Auto;
 };
 
 struct OutputOptions {
@@ -2851,6 +2867,8 @@ struct LoadSummary {
     std::string ablate_sidecar;
     // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.
     bool dynamic_ablation = false;
+    // ExecutionOptions::ablation On and Off can be honoured: the Program switches one request's cut.
+    bool per_request_ablation = false;
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;

@@ -591,6 +591,14 @@ int main() {
                           done.at("request").at("response_id") == "chatcmpl_wire_471",
                       "terminal log cannot be joined to the same public request and response");
     failures += check(done.at("prefix_miss").is_null(), "a request without a miss record logged one");
+    // The request's `ablation`: null for auto, its value when forced.
+    failures += check(done.at("request").at("ablation_request").is_null(), "an auto request logged an ablation");
+    RequestLogContext forced = context;
+    forced.ablation          = infernix::AblationRequest::Off;
+    failures += check(Json::parse(format_request_done_json("serve-test", 3000, forced, outcome))
+                              .at("request")
+                              .at("ablation_request") == "off",
+                      "a forced request lost its ablation");
     // --dynamic-ablation: null without a gate decision; the decision's fields with one.
     failures += check(done.at("ablation_gate").is_null(), "a request without a gate decision logged one");
     GenerationOutcome gated = outcome;

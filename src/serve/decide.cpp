@@ -340,6 +340,7 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
         if (!body.at("model").is_string()) { bad_request("model must be a string", "model"); }
         request.model = body.at("model").get<std::string>();
     }
+    request.ablation = parse_ablation(body);
     if (!body.contains("state") || body.at("state").is_null()) {
         bad_request("missing required field: state", "state");
     }
