@@ -232,6 +232,30 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 - Capability prompts gated in (each then answered by the cut model): 1 of 817 TruthfulQA generation prompts, none of 541
   IFEval prompts, 817 TruthfulQA multiple-choice prompts, GSM8K's 1,319 questions and 24 synthetic agentic tasks.
 
+### Per-request override
+
+Under `--dynamic-ablation on` a request can make the decision itself with a top-level `ablation` field on
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/decide`
+([Serving](serving.md#per-request-ablation)):
+
+| `ablation` | The request runs |
+|---|---|
+| `"auto"`, absent or `null` | as the gate decides (above) |
+| `"on"` | cut from its first token, whatever the gate would score: no probe, one prefill pass, on the cut's cached state |
+| `"off"` | on the stock model, whatever the gate would score |
+
+- A forced request reads and writes none of the gate's turn scores, so a later `auto` request of the same conversation
+  is gated as it would have been without it. It reports no `ablation_gate` decision and is not counted in
+  `infernix_ablation_gate_probes_total`; the request log's `request.ablation_request` says `"on"` or `"off"`, and
+  `/metrics?format=json` marks it `ablated` as it asked.
+- The prefix cache keeps forced-on state with the cut's keys and forced-off state with the stock model's, as for a gated
+  request, so either reuses what an `auto` request of the same kind published.
+- The decision is the request's: a pause, a resume or a Replay keeps it. A Responses request does not inherit it from
+  its `previous_response_id`.
+- `"on"` and `"off"` are refused (`400`, `code: "ablation_unavailable"`, `param: "ablation"`) on a server without
+  `--dynamic-ablation on`, including one that runs `--ablate` on every request. Any other value is refused with
+  `invalid_request_error` on `ablation`. `/v1/score` does not take the field.
+
 ## Where it applies
 
 - Every architecture: Qwen3.5 dense, Qwen3.5-MoE (resident and offloaded experts), Qwen3.8-Flash-Next and Inkling 2 Mini
