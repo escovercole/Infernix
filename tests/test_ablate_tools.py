@@ -1241,6 +1241,7 @@ def test_implant_sidecar_math_and_roundtrip(tmp_path: Path) -> None:
     sc = IM.build_implant_sidecar(u_ans, u_cot=u_cot, thresholds_off=t_off, thresholds_on=t_on)
     path = SC.save(tmp_path / "implant.safetensors", sc)
     back = SC.load(path)
+    assert isinstance(back.config.get("generation", {}).get("source"), str) and back.config["generation"]["source"]
     assert back.config["clamp"] == "relu" and back.config["decode_only"] is True
     assert back.config["alpha_residual_per_layer"]["12"] == [0.0, 0.0, 1.0]
     assert back.config["alpha_residual_per_layer"]["18"] == 0.6

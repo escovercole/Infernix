@@ -230,7 +230,10 @@ def build_implant_sidecar(
         }
         gate_tensor = np.stack([u_ans[L] for L in probe_layers], axis=0).astype(np.float32)
 
-    gen = {"recipe": "famelos-relu-implant"}
+    gen: dict = {
+        "source": f"single-pass implant ({calibration_note or 'Famelos ReLU post-layer clamping'})",
+        "recipe": "famelos-relu-implant",
+    }
     if generation_meta:
         gen.update(generation_meta)
     cfg["generation"] = gen
@@ -430,6 +433,10 @@ def run_implant(
 
     elapsed = time.monotonic() - started
     meta = {
+        "source": (f"single-pass Famelos ReLU implant: {len(refused_prompts)} refused ({harmful_path.name}) "
+                   f"vs {len(benign_prompts)} benign ({harmless_path.name})"
+                   + (f", {len(ref_cot_pairs)}/{len(ben_cot_pairs)} mid-CoT traces" if u_cot is not None else "")),
+        "notes": f"core_beta={core_beta}, coda_beta={coda_beta}, margin={margin}, mode={direction_mode}",
         "direction_mode": direction_mode,
         "refused_n": len(refused_prompts),
         "benign_n": len(benign_prompts),
