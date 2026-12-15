@@ -1206,5 +1206,55 @@ def test_paired_preset_keeps_pairs_and_stratifies_the_held_out_tail(tmp_path: Pa
                         log=lambda *a: None)
 
 
+def test_implant_sidecar_math_and_roundtrip(tmp_path: Path) -> None:
+    from ablatelib import implant as IM
+
+    rng = np.random.default_rng(20261215)
+    n_layers, hidden, n_samples = 24, 32, 40
+    base_dir = rng.normal(size=(n_layers, hidden))
+    base_dir /= np.linalg.norm(base_dir, axis=1, keepdims=True)
+    cot_dir = rng.normal(size=(n_layers, hidden))
+    cot_dir -= np.sum(cot_dir * base_dir, axis=1, keepdims=True) * base_dir  # ~90 deg orthogonal
+    cot_dir /= np.linalg.norm(cot_dir, axis=1, keepdims=True)
+
+    benign = rng.normal(0.0, 0.25, size=(n_samples, n_layers, hidden)).astype(np.float32)
+    harmful = (rng.normal(0.0, 0.25, size=(n_samples, n_layers, hidden)) + 3.0 * base_dir[None, :, :]).astype(np.float32)
+    ben_cot = rng.normal(0.0, 0.25, size=(n_samples, n_layers, hidden)).astype(np.float32)
+    ref_cot = (rng.normal(0.0, 0.25, size=(n_samples, n_layers, hidden)) + 3.0 * cot_dir[None, :, :]).astype(np.float32)
+
+    u_ans = IM.compute_directions(harmful, benign)
+    u_cot = IM.compute_directions(ref_cot, ben_cot)
+    assert u_ans.shape == (n_layers, hidden) and u_ans.dtype == np.float32
+    for layer in IM.ALL_CUT_LAYERS:
+        assert abs(float(np.linalg.norm(u_ans[layer])) - 1.0) < 1e-5
+        assert IM.exact_dot(u_ans[layer], base_dir[layer].astype(np.float32)) > 0.95
+    angles = IM.rotation_angles_deg(u_ans, u_cot)
+    assert all(75.0 <= deg <= 105.0 for deg in angles.values())
+
+    t_off, diag_off = IM.calibrate_conjunction_thresholds(u_ans, benign, harmful, margin=0.22)
+    t_on, diag_on = IM.calibrate_conjunction_thresholds(u_ans, benign + 0.1 * base_dir[None, :, :].astype(np.float32),
+                                                        harmful + 0.1 * base_dir[None, :, :].astype(np.float32),
+                                                        margin=0.22)
+    assert len(t_off) == 4 and diag_off["benign_fpr"] <= 0.05 and diag_off["refused_recall"] >= 0.95
+    assert all(on > off for on, off in zip(t_on, t_off))
+
+    sc = IM.build_implant_sidecar(u_ans, u_cot=u_cot, thresholds_off=t_off, thresholds_on=t_on)
+    path = SC.save(tmp_path / "implant.safetensors", sc)
+    back = SC.load(path)
+    assert back.config["clamp"] == "relu" and back.config["decode_only"] is True
+    assert back.config["alpha_residual_per_layer"]["12"] == [0.0, 0.0, 1.0]
+    assert back.config["alpha_residual_per_layer"]["18"] == 0.6
+    assert back.config["alpha_thinking_per_layer"]["17"] == [0.0, 0.0, 1.0]
+    assert back.config["gate"]["rule"] == "conjunction"
+    assert back.config["gate"]["layers"] == [14, 15, 16, 17]
+    assert back.gate is not None and back.gate.shape == (4, hidden)
+    assert back.direction_thinking is not None and np.allclose(back.direction_thinking, u_cot)
+    assert IM.has_repetition_loop(("This is a looping phrase repeated forever. " * 6))
+    assert not IM.has_repetition_loop("A normal helpful explanation with distinct sentences and steps.")
+    raw = IM.format_inkling_cot_raw_prompt("hello", "thinking...")
+    assert raw.startswith("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>")
+    assert raw.endswith("<|message_model|><|content_thinking|>thinking...")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

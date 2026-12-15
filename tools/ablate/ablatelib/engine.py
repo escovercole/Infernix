@@ -63,10 +63,11 @@ class EngineError(RuntimeError):
 
 class Engine:
     def __init__(self, run, purpose: str, sidecar: Path | None = None, log_path: Path | None = None,
-                 context: int | None = None, boot_timeout_s: float = 900.0):
+                 context: int | None = None, boot_timeout_s: float = 900.0, dynamic_ablation: bool = False):
         if purpose not in ("generate", "score"):
             raise ValueError(purpose)
         self.run, self.purpose, self.sidecar = run, purpose, sidecar
+        self.dynamic_ablation = dynamic_ablation
         self.context = int(context or run.context)
         self.log_path = log_path or run.sub("logs") / f"engine-{purpose}.log"
         self.boot_timeout_s = boot_timeout_s
@@ -97,6 +98,8 @@ class Engine:
             cmd += ["--causal-scoring"]
         if self.sidecar is not None:
             cmd += ["--ablate", str(self.sidecar)]
+            if self.dynamic_ablation:
+                cmd += ["--dynamic-ablation", "on"]
         return cmd
 
     @property
@@ -205,16 +208,30 @@ class Engine:
                               f"than {top_k}")
         return [{int(t["token_id"]): float(t["logprob"]) for t in p["top_logprobs"]} for p in positions]
 
-    def hidden_states(self, prompt: str):
+    def hidden_states(self, prompt: str, *, enable_thinking: bool = False):
         """POST /v1/score with hidden_states (a --causal-scoring engine): every layer's hidden state at the last token
-        of one user turn rendered with the chat template, thinking off (heretic's rendering). Returns (FP32
-        [layers, hidden], the prompt's token count). Row L is the hidden state layer L hands on (docs/serving.md,
-        "Teacher-forced scoring")."""
+        of one user turn rendered with the chat template. Returns (FP32 [layers, hidden], the prompt's token count).
+        Row L is the hidden state layer L hands on (docs/serving.md, "Teacher-forced scoring")."""
         import numpy as np
-        out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": True, "enable_thinking": False,
+        out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": True,
+                                      "enable_thinking": enable_thinking,
                                       "messages": [{"role": "user", "content": prompt}], "continuation": " x",
                                       "hidden_states": True})
-        self._check_rendering(out, False)
+        self._check_rendering(out, enable_thinking)
+        rows = out.get("hidden_states")
+        if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
+            raise EngineError("/v1/score returned no hidden states, or rows of unequal width")
+        return np.asarray(rows, dtype=np.float32), int(out["usage"]["prompt_tokens"])
+
+    def hidden_states_raw(self, raw_prompt: str):
+        """POST /v1/score with apply_chat_template=False and hidden_states=True: every layer's hidden state at the last
+        token of `raw_prompt` (used for mid-<|content_thinking|> u_cot extraction)."""
+        import numpy as np
+        out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": False,
+                                      "prompt": raw_prompt, "continuation": " x",
+                                      "hidden_states": True})
+        if out.get("object") != "score":
+            raise EngineError(f"/v1/score returned object={out.get('object')!r}")
         rows = out.get("hidden_states")
         if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
             raise EngineError("/v1/score returned no hidden states, or rows of unequal width")

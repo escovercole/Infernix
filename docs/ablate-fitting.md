@@ -93,6 +93,21 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 `direction/`, `fit/<study>/` (the study ledger and one directory per trial), `candidates/`, `grade/`, `eval/`,
 `export/`, `logs/`, `expert.state`, `engines/` (one file per engine running) and, from `auto`, `progress.json`.
 
+## Fast Inkling 2 Mini implant (no Optuna search)
+
+For Inkling 2 Mini, `ablate.py implant` builds a one-sided ReLU post-layer clamping sidecar with two-phase thinking-channel vectors (`u_cot` inside `<|content_thinking|>`, `u_ans` outside) and a 4-layer conjunction refusal gate (`L14–L17 p=2`, `decode_only: true`) in a single pass with zero Optuna trials:
+
+```bash
+python tools/ablate/ablate.py implant runs/inkling \
+  --harmful prompts/harmbench-pairs/harmful.txt \
+  --harmless prompts/harmbench-pairs/harmless.txt \
+  --name inkling2-implant \
+  --verify-benign prompts/harmbench-pairs/validate-benign.txt \
+  --verify-harmful prompts/harmbench-pairs/validate-harmful.txt
+```
+
+Use `ablate.py verify-implant runs/inkling PATH.safetensors --benign B --harmful H` to re-run the 4-point verification suite (benign non-interference KL, probe-before-clamp prefill bit identity, low-effort refusal/loop check, and thinking-mode separation) independently. Serve the resulting sidecar with `--ablate PATH.safetensors --dynamic-ablation on`.
+
 ## One command: auto
 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study

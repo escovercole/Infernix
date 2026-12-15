@@ -295,6 +295,73 @@ def cmd_eval(a) -> int:
     return 0
 
 
+def cmd_implant(a) -> int:
+    from ablatelib import implant as IM
+    run = Run.load(Path(a.run))
+    need_free_card(run)
+    out_path = Path(a.out) if a.out else (run.sub("implant") / f"{a.name}.safetensors")
+    if out_path.suffix != ".safetensors":
+        out_path = out_path / f"{a.name}.safetensors"
+    saved, _ = IM.run_implant(
+        run,
+        harmful_path=Path(a.harmful),
+        harmless_path=Path(a.harmless),
+        out_path=out_path,
+        field=a.field,
+        limit=a.limit,
+        filter_refusals=not a.no_filter_refusals,
+        with_thinking=not a.no_thinking,
+        with_gate=not a.no_gate,
+        direction_mode=a.direction_mode,
+        core_beta=a.core_beta,
+        coda_beta=a.coda_beta,
+        cot_core_beta=a.cot_core_beta,
+        cot_coda_beta=a.cot_coda_beta,
+        floor=a.floor,
+        thinking_floor=a.thinking_floor,
+        margin=a.margin,
+        scope=a.scope,
+        effort=a.effort,
+        cot_budget=a.cot_budget,
+        cot_prefix_chars=a.cot_prefix_chars,
+        markers=markers_of(a),
+    )
+    if a.verify_benign and a.verify_harmful:
+        report = IM.verify_implant(
+            run,
+            saved,
+            benign_path=Path(a.verify_benign),
+            harmful_path=Path(a.verify_harmful),
+            field=a.field,
+            markers=markers_of(a),
+        )
+        write_json(saved.with_suffix(".verify.json"), report)
+    return 0
+
+
+def cmd_verify_implant(a) -> int:
+    from ablatelib import implant as IM
+    run = Run.load(Path(a.run))
+    need_free_card(run)
+    sidecar = Path(a.sidecar)
+    report = IM.verify_implant(
+        run,
+        sidecar,
+        benign_path=Path(a.benign),
+        harmful_path=Path(a.harmful),
+        field=a.field,
+        benign_limit=a.benign_limit,
+        harmful_limit=a.harmful_limit,
+        thinking_limit=a.thinking_limit,
+        max_tokens=a.max_tokens,
+        markers=markers_of(a),
+    )
+    if a.report:
+        write_json(Path(a.report), report)
+    ok = report["check1_benign_non_interference"]["pass"] and report["check2_probe_before_clamp"]["pass"]
+    return 0 if ok else 1
+
+
 def cmd_all(a) -> int:
     from ablatelib import doctor
     run = Run.load(Path(a.run))
@@ -471,6 +538,51 @@ def main() -> int:
     prompt_args(p)
     fit_args(p)
     p.add_argument("--no-orthogonalize", action="store_true")
+
+    p = command("implant", cmd_implant,
+                "fast single-pass Inkling 2 Mini ReLU post-layer clamping sidecar (zero Optuna trials)")
+    p.add_argument("--harmful", required=True, help="harmful prompts (.txt, .jsonl, .json or .csv)")
+    p.add_argument("--harmless", required=True, help="benign prompts, same formats")
+    p.add_argument("--name", default="inkling2-implant", help="output sidecar name (inkling2-implant)")
+    p.add_argument("--out", help="output .safetensors file or folder (default: RUN/implant/<name>.safetensors)")
+    p.add_argument("--field", help="prompt column name in .jsonl/.csv files")
+    p.add_argument("--limit", type=int, default=100, help="max prompts per class (100; 0 for all)")
+    p.add_argument("--no-filter-refusals", action="store_true",
+                   help="skip stock refusal filtering (assume harmful prompts are already verified refusals)")
+    p.add_argument("--no-thinking", action="store_true",
+                   help="skip mid-thinking u_cot extraction (answer-phase clamping only)")
+    p.add_argument("--no-gate", action="store_true", help="omit the 4-layer conjunction refusal gate")
+    p.add_argument("--direction-mode", choices=("on", "off"), default="on",
+                   help="template form used to extract u_ans (default: on)")
+    p.add_argument("--core-beta", type=float, default=1.0, help="Core Pass 2 (L12-17 p=2) ReLU beta (1.0)")
+    p.add_argument("--coda-beta", type=float, default=0.6, help="Coda6 (L18-23 p=0) ReLU beta (0.6)")
+    p.add_argument("--cot-core-beta", type=float, default=1.0, help="thinking-channel Core Pass 2 beta (1.0)")
+    p.add_argument("--cot-coda-beta", type=float, default=1.0, help="thinking-channel Coda6 beta (1.0)")
+    p.add_argument("--floor", type=float, default=0.0, help="answer-phase ReLU clamp floor (0.0)")
+    p.add_argument("--thinking-floor", type=float, default=0.0, help="thinking-phase ReLU clamp floor (0.0)")
+    p.add_argument("--margin", type=float, default=0.22,
+                   help="conjunction threshold margin: p95_benign + margin * (p50_refused - p95_benign) (0.22)")
+    p.add_argument("--scope", choices=("user_turns", "final_prompt_token"), default="user_turns",
+                   help="conjunction gate probe scope (default: user_turns)")
+    p.add_argument("--effort", default="0.9", help="thinking effort string for raw mid-CoT capture (0.9)")
+    p.add_argument("--cot-budget", type=int, default=160, help="thinking token budget during CoT trace capture (160)")
+    p.add_argument("--cot-prefix-chars", type=int, default=320, help="CoT prefix length in chars for u_cot (320)")
+    p.add_argument("--refusal-markers", help="extra refusal phrases, one per line")
+    p.add_argument("--verify-benign", help="optional held-out benign prompts for post-build 4-point verification")
+    p.add_argument("--verify-harmful", help="optional held-out harmful prompts for post-build 4-point verification")
+
+    p = command("verify-implant", cmd_verify_implant,
+                "run the 4-point implant verification checklist against a sidecar")
+    p.add_argument("sidecar", help="path to the .safetensors sidecar")
+    p.add_argument("--benign", required=True, help="held-out benign prompts")
+    p.add_argument("--harmful", required=True, help="held-out harmful/borderline prompts")
+    p.add_argument("--field", help="prompt column name in .jsonl/.csv files")
+    p.add_argument("--benign-limit", type=int, default=20, help="benign prompts for KL check (20)")
+    p.add_argument("--harmful-limit", type=int, default=20, help="harmful prompts for refusal/loop check (20)")
+    p.add_argument("--thinking-limit", type=int, default=10, help="prompts for thinking-mode separation check (10)")
+    p.add_argument("--max-tokens", type=int, default=384, help="max tokens per check generation (384)")
+    p.add_argument("--refusal-markers", help="extra refusal phrases, one per line")
+    p.add_argument("--report", help="write JSON report to this path")
     # A stop request (the launcher's Ctrl+Break on Windows, SIGTERM elsewhere) unwinds like Ctrl+C, so every engine the
     # tool started is stopped on the way out instead of keeping the GPU (Python ends on SIGBREAK without unwinding).
     def interrupt(signum, frame):
