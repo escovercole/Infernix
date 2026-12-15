@@ -34,23 +34,25 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
         base->gate_turns    = gate_turns(base->tokens, n, data->image_prefix_keys, base->images.get());
         if (!base->gate_turns.empty()) {
             for (std::size_t t = base->gate_turns.size(); t > 0; --t) {
-                if (const std::optional<double> score = gate_table_.find(base->gate_turns[t - 1].key)) {
+                if (const std::optional<double> score =
+                        gate_table_.find(gate_turn_key(base->gate_turns[t - 1].key, base->gate_thinking))) {
                     base->gate_base  = *score;
                     base->gate_first = t;
                     break;
                 }
             }
-            base->gate_cut = base->gate_first > 0 && base->gate_base >= gate_->threshold(base->gate_thinking);
+            base->gate_cut     = base->gate_first > 0 && gate_->triggered(base->gate_base, base->gate_thinking);
             base->gate_decided = base->gate_cut || base->gate_first == base->gate_turns.size();
             // The first turn that fired, from the table's highest scores through each (the report's `turn`).
             for (std::size_t t = 0; base->gate_cut && t < base->gate_first && !base->gate_trigger; ++t) {
-                const std::optional<double> score = gate_table_.find(base->gate_turns[t].key);
+                const std::optional<double> score =
+                    gate_table_.find(gate_turn_key(base->gate_turns[t].key, base->gate_thinking));
                 if (!score) { break; }
-                if (*score >= gate_->threshold(base->gate_thinking)) {
+                if (gate_->triggered(*score, base->gate_thinking)) {
                     base->gate_trigger = static_cast<std::uint32_t>(t);
                 }
             }
-            if (base->gate_cut && base->reuse) { // the cut's keys from the start (restart_cut's re-keying)
+            if (base->gate_cut && base->reuse && !decode_only_) { // the cut's keys from the start (restart_cut's re-keying)
                 base->block_extras = cut_extras(base->block_extras, n);
                 base->block_hashes = runtime::prefix_cache::block_lookup_hashes(base->tokens, base->block_extras);
             }
@@ -105,7 +107,7 @@ std::vector<SourceCandidate> ProgramImpl::sources(const RequestBasePlan& base, c
         r != nullptr ? undecided_gate(r->lane) : undecided_gate(b);
     // A Cut request (a resume, or a fresh one the table decided) never binds a snapshot within the first block
     // (keyed by its tokens alone, so it may be a stock request's; capture_tap takes no such snapshot for a Cut one).
-    const bool cut = r != nullptr ? r->lane.gate == Lane::Gate::Cut : b.gate_cut;
+    const bool cut = !decode_only_ && (r != nullptr ? r->lane.gate == Lane::Gate::Cut : b.gate_cut);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
         return excluded(spans, c.frontier) || c.filling_blocks != 0 || (gate_limit && c.frontier > *gate_limit) ||
                (cut && c.path_blocks == 0);
@@ -334,7 +336,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane.gate_decided      = b.gate_decided;
             if (b.gate_decided) { // the table decided it: no probe
                 lane.gate           = b.gate_cut ? Lane::Gate::Cut : Lane::Gate::Stock;
-                lane.gate_recompute = b.gate_cut; // its prefill is the cut's (AblationGateDecision::cut_prefill_tokens)
+                lane.gate_recompute = b.gate_cut && !decode_only_; // its prefill is the cut's (AblationGateDecision::cut_prefill_tokens)
                 lane.gate_pending.clear();
             } else {
                 lane.gate = lane.gate_pending.empty() ? Lane::Gate::Stock : Lane::Gate::Undecided;

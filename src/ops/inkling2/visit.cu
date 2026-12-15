@@ -196,17 +196,52 @@ __device__ __forceinline__ float cta_max(float v, float (&scratch)[kWarpsH]) {
     return m;
 }
 
-// --ablate (inkling2_visit.h ResidualCut): y -= fl32(alpha c) d with c = d . y, the column's dot in the pinned order
-// (a thread's 8 products folded, then the CTA's reduction).
-__device__ __forceinline__ void cut8(float (&y)[8], const float* d, float alpha, float (*scratch)[1][kWarpsH]) {
+// --ablate (inkling2_visit.h ResidualCut):
+//   TwoSided: y -= fl32(alpha c) d
+//   Relu:     if (c > floor) y -= fl32(alpha (c - floor)) d
+// with c = d . y summed in the pinned order (a thread's 8 products folded, then the CTA's reduction).
+// Returns true if y was modified (always true for TwoSided, dot > floor for Relu).
+__device__ __forceinline__ bool apply_cut8(float (&y)[8], const float* d, float alpha, float floor_val, CutMode mode,
+                                           float (*scratch)[1][kWarpsH]) {
     float acc = 0.0F;
 #pragma unroll
     for (int j = 0; j < 8; ++j) { acc = canon::fma_rn(d[j], y[j], acc); }
     float dot[1] = {acc};
     cta_sum<1>(dot, *scratch);
-    const float g = canon::mul_rn(alpha, dot[0]);
+    float excess = dot[0];
+    if (mode == CutMode::Relu) {
+        if (!(dot[0] > floor_val)) { return false; }
+        excess = canon::add_rn(dot[0], -floor_val);
+    }
+    const float g = canon::mul_rn(alpha, excess);
 #pragma unroll
     for (int j = 0; j < 8; ++j) { y[j] = canon::fma_rn(-g, d[j], y[j]); }
+    return true;
+}
+
+// Resolves a column's active cut (uniform across the CTA since t = blockIdx.x). Returns 0 if off, 1 if using the
+// answer/default direction, 2 if using the thinking direction (col_mode == 2).
+__device__ __forceinline__ int resolve_column_cut(const ResidualCut& cut, const detail::Column& col, int t, float& alpha,
+                                                  float& floor_val) {
+    if (cut.col_mode != nullptr) {
+        const std::uint8_t m = cut.col_mode[t];
+        if (m == 0) { return 0; }
+        if (m == 2) {
+            if (cut.thinking_direction == nullptr || cut.thinking_alpha == 0.0F) { return 0; }
+            alpha     = cut.thinking_alpha;
+            floor_val = cut.thinking_floor;
+            return 2;
+        }
+        if (cut.direction == nullptr || cut.alpha == 0.0F) { return 0; }
+        alpha     = cut.alpha;
+        floor_val = cut.floor;
+        return 1;
+    }
+    if (cut.lane_on != nullptr && cut.lane_on[col.lane] == 0) { return 0; }
+    if (cut.direction == nullptr || cut.alpha == 0.0F) { return 0; }
+    alpha     = cut.alpha;
+    floor_val = cut.floor;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------- mixes
@@ -524,20 +559,14 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const Column& col,
     if (plan.ring()) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
 }
 
-// --dynamic-ablation: whether the column's lane is cut (ResidualCut::lane_on; null: every column). One CTA a column, so
-// the choice is uniform over the CTA and cut8's reduction stays convergent. Read after pdl::enter: the byte is written
-// on the stream between calls.
-__device__ __forceinline__ bool lane_cut_on(const std::uint8_t* lane_on, const Column& col) {
-    return lane_on == nullptr || lane_on[col.lane] != 0;
-}
-
-// mlp_tail in the entry's cut instances (--ablate): the conv's output is cut before the add, the ring keeping the uncut
-// combined output. A function of its own, so the plain instances' code is mlp_tail's alone. `on` false
-// (--dynamic-ablation, an uncut lane): no cut at all, the plain tail's arithmetic.
+// mlp_tail in the entry's cut instances (--ablate):
+// - LaneWrite: the conv's output m is cut before cand + m, the ring keeping the uncut combined output.
+// - PostLayer: out = bf16(cand + m) is formed first, then cut and rounded to BF16 only if modified (leaving unclamped
+//   columns bit-exact).
 template <bool Fast = false, class Plan>
-__device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const Column& col, const Plan& plan, int c,
+__device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const Column& col, const Plan& plan, int t, int c,
                                              const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
-                                             float (&out)[8], const float* direction, float alpha, bool on,
+                                             float (&out)[8], const ResidualCut& cut, const float* preloaded_d,
                                              float (*scratch)[1][kWarpsH]) {
     float x[4][8];
     combine_rows(rows.e, x[0]);
@@ -551,12 +580,24 @@ __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const Column& 
     }
     float m[8];
     conv8<Fast>(w, x, m);
-    if (on) { cut8(m, direction, alpha, scratch); }
+    float alpha = 0.0F, floor_val = 0.0F;
+    const int which = resolve_column_cut(cut, col, t, alpha, floor_val);
+    const auto do_cut = [&](float (&target)[8]) -> bool {
+        if (which == 0) { return false; }
+        if (which == 2) {
+            float td[8];
+            weight8(cut.thinking_direction + c, td);
+            return apply_cut8(target, td, alpha, floor_val, cut.mode, scratch);
+        }
+        return apply_cut8(target, preloaded_d, alpha, floor_val, cut.mode, scratch);
+    };
+    if (cut.site == CutSite::LaneWrite) { (void)do_cut(m); }
     float cand[8];
     unpack8(rows.cand, cand);
 #pragma unroll
     for (int j = 0; j < 8; ++j) { out[j] = canon::add_rn(cand[j], m[j]); }
     round8(out);
+    if (cut.site == CutSite::PostLayer && do_cut(out)) { round8(out); }
     if (plan.ring()) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
 }
 
@@ -622,9 +663,8 @@ __device__ __forceinline__ void conv_lean(const std::uint16_t* taps, int c, cons
 
 // mlp_tail / mlp_tail_cut with one lag's rows in registers at a time.
 template <bool Cut, class Plan>
-__device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const Column& col, const Plan& plan, int c,
-                                              const float* direction, float alpha, bool on, float (*scratch)[1][kWarpsH],
-                                              float (&out)[8]) {
+__device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const Column& col, const Plan& plan, int t, int c,
+                                              const ResidualCut* cut, float (*scratch)[1][kWarpsH], float (&out)[8]) {
     const auto lag = [&](int k, float (&x)[8]) {
         if (k == 0) {
             combine8_raw(tail.experts, col.t, c, x);
@@ -638,11 +678,15 @@ __device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const Column&
     };
     float m[8], x0[8];
     conv_lean(tail.conv, c, lag, m, x0);
+    int which       = 0;
+    float alpha     = 0.0F;
+    float floor_val = 0.0F;
     if constexpr (Cut) {
-        if (on) {
+        which = resolve_column_cut(*cut, col, t, alpha, floor_val);
+        if (which != 0 && cut->site == CutSite::LaneWrite) {
             float d[8];
-            weight8(direction, d);
-            cut8(m, d, alpha, scratch);
+            weight8((which == 2 ? cut->thinking_direction : cut->direction) + c, d);
+            (void)apply_cut8(m, d, alpha, floor_val, cut->mode, scratch);
         }
     }
     float cand[8];
@@ -650,6 +694,13 @@ __device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const Column&
 #pragma unroll
     for (int j = 0; j < 8; ++j) { out[j] = canon::add_rn(cand[j], m[j]); }
     round8(out);
+    if constexpr (Cut) {
+        if (which != 0 && cut->site == CutSite::PostLayer) {
+            float d[8];
+            weight8((which == 2 ? cut->thinking_direction : cut->direction) + c, d);
+            if (apply_cut8(out, d, alpha, floor_val, cut->mode, scratch)) { round8(out); }
+        }
+    }
     if (plan.ring()) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x0); }
 }
 
@@ -868,7 +919,9 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
         for (int i = 0; i < NQ; ++i) { weight8(a.norms[i] + c, nw[i]); }
     }
     [[maybe_unused]] CutWords<kCut> cut_d;
-    if constexpr (kCut) { weight8(a.tail_cut.direction + c, cut_d.d); }
+    if constexpr (kCut) {
+        if (a.tail_cut.direction != nullptr) { weight8(a.tail_cut.direction + c, cut_d.d); }
+    }
     // The tail's column and its ring history (rows of earlier calls) before the wait when early_history; a call with a
     // history snapshot (a prompt) reads them after it. The column map is read where it is used (MapPlan): a plan kept
     // through the wait spilled this kernel (9 to 22 words a thread, 12-09), its registers being the queries' and taps'.
@@ -916,8 +969,7 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
         const MapPlan plan{a.map, col};
         if constexpr (kCut) {
             __shared__ float s_cut[1][kWarpsH];
-            mlp_tail_cut<Fast>(a.tail, col, plan, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha,
-                               lane_cut_on(a.tail_cut.lane_on, col), &s_cut);
+            mlp_tail_cut<Fast>(a.tail, col, plan, t, c, conv, trows, hist, tail_h, a.tail_cut, cut_d.d, &s_cut);
         } else {
             mlp_tail<Fast>(a.tail, col, plan, c, conv, trows, hist, tail_h);
         }
@@ -1007,10 +1059,9 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) entry_wide_kernel(
         __shared__ float s_cut[1][kWarpsH];
         float v[8];
         if constexpr (kCut) {
-            mlp_tail_lean<true>(a.tail, col, plan, c, a.tail_cut.direction + c, a.tail_cut.alpha,
-                                lane_cut_on(a.tail_cut.lane_on, col), &s_cut, v);
+            mlp_tail_lean<true>(a.tail, col, plan, t, c, &a.tail_cut, &s_cut, v);
         } else {
-            mlp_tail_lean<false>(a.tail, col, plan, c, nullptr, 0.0F, false, nullptr, v);
+            mlp_tail_lean<false>(a.tail, col, plan, t, c, nullptr, nullptr, v);
         }
         store8(a.tail_out + row, v);
         h = pack8(v);
@@ -1112,7 +1163,9 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
     float nw[8];
     if constexpr (!Messages) { weight8(a.norm + c, nw); }
     [[maybe_unused]] CutWords<kCut> cut_d;
-    if constexpr (kCut) { weight8(a.cut.direction + c, cut_d.d); }
+    if constexpr (kCut) {
+        if (a.cut.direction != nullptr) { weight8(a.cut.direction + c, cut_d.d); }
+    }
     // The column and its history plan (the call's upload) before the wait, and its ring history (rows of earlier calls)
     // too when early_history; a call with a history snapshot (a prompt) reads those rows after it.
     const bool early       = early_history(a.ring);
@@ -1160,7 +1213,15 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
     if (plan.ring()) { store8(ring_row(a.ring, col.lane, col.pos) + c, x[0]); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
-        if (lane_cut_on(a.cut.lane_on, col)) { cut8(attn, cut_d.d, a.cut.alpha, &s_cut); }
+        float alpha = 0.0F, floor_val = 0.0F;
+        const int which = resolve_column_cut(a.cut, col, t, alpha, floor_val);
+        if (which == 2) {
+            float td[8];
+            weight8(a.cut.thinking_direction + c, td);
+            (void)apply_cut8(attn, td, alpha, floor_val, a.cut.mode, &s_cut);
+        } else if (which == 1) {
+            (void)apply_cut8(attn, cut_d.d, alpha, floor_val, a.cut.mode, &s_cut);
+        }
     }
 
     float cand[8];
@@ -1245,10 +1306,12 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_ker
     if (plan.ring()) { store8(ring_row(a.ring, col.lane, col.pos) + c, x0); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
-        if (lane_cut_on(a.cut.lane_on, col)) {
+        float alpha = 0.0F, floor_val = 0.0F;
+        const int which = resolve_column_cut(a.cut, col, t, alpha, floor_val);
+        if (which != 0) {
             float d[8];
-            weight8(a.cut.direction + c, d);
-            cut8(attn, d, a.cut.alpha, &s_cut);
+            weight8((which == 2 ? a.cut.thinking_direction : a.cut.direction) + c, d);
+            (void)apply_cut8(attn, d, alpha, floor_val, a.cut.mode, &s_cut);
         }
     }
 
@@ -1434,10 +1497,21 @@ void launch_entry(const Args& a, cudaStream_t stream) {
     }
 }
 
-// --ablate: a cut's direction is a 16-byte aligned device vector and its strength in (0, 4].
-void check_cut(const ResidualCut& cut, const char* op) {
-    if (cut.direction == nullptr || !aligned16(cut.direction) || !(cut.alpha > 0.0F) || !(cut.alpha <= 4.0F)) {
-        throw std::invalid_argument(std::string(op) + ": a cut needs a 16-byte aligned direction and alpha in (0, 4]");
+// --ablate: every active cut direction is 16-byte aligned with alpha in (0, 4], and floors are finite.
+void check_cut(const ResidualCut& cut, const char* op, bool allow_post_layer = true) {
+    if (!allow_post_layer && cut.site == CutSite::PostLayer) {
+        throw std::invalid_argument(std::string(op) + ": post-layer residual cuts apply to visit_entry/final_mix only");
+    }
+    const bool ans_ok =
+        cut.alpha == 0.0F ? true : (cut.direction != nullptr && aligned16(cut.direction) && cut.alpha > 0.0F && cut.alpha <= 4.0F);
+    const bool cot_ok = cut.thinking_alpha == 0.0F
+                            ? true
+                            : (cut.thinking_direction != nullptr && aligned16(cut.thinking_direction) &&
+                               cut.thinking_alpha > 0.0F && cut.thinking_alpha <= 4.0F);
+    const auto finite_f = [](float v) { return (v - v) == 0.0F; };
+    if (!cut.active() || !ans_ok || !cot_ok || !finite_f(cut.floor) || !finite_f(cut.thinking_floor)) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": a cut needs 16-byte aligned direction(s), alpha in (0, 4] and finite floors");
     }
 }
 
@@ -1578,7 +1652,7 @@ void mlp_entry(const MlpEntryArgs& a, cudaStream_t stream) {
 
 void mlp_entry(const MlpEntryCutArgs& a, cudaStream_t stream) {
     const bool messages = check_mlp_entry(a);
-    check_cut(a.cut, "inkling2 mlp_entry");
+    check_cut(a.cut, "inkling2 mlp_entry", false);
     const auto config = columns_launch(a.columns, stream);
     if (a.columns <= kFastColumns) {
         CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryCutArgs>, a)

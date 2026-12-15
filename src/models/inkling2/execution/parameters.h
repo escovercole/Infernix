@@ -118,15 +118,30 @@ struct Parameters {
     std::optional<AblateParameters> ablate; // --ablate (docs/ablate.md): the direction's device copy, each visit's cuts
 
     // A lane's cut on `visit` (its layer's alpha on that pass, TextConfig::visit_layer and visit_pass): inactive without
-    // --ablate or where the sidecar leaves the lane uncut on that pass.
+    // --ablate or where the sidecar leaves the lane uncut on that pass. When sidecar.site == PostLayer, Lane::Mlp
+    // carries the post-layer residual cut (and optional thinking-channel cut).
     [[nodiscard]] ops::inkling2::ResidualCut ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept {
         if (!ablate) { return {}; }
         const ops::DirectionCut cut = ablate->cut(visit, lane);
-        return {cut.direction, cut.alpha};
+        ops::inkling2::ResidualCut out;
+        out.direction = cut.direction;
+        out.alpha     = cut.alpha;
+        out.floor     = ablate->floor;
+        out.mode      = ablate->clamp == AblateParameters::ClampMode::Relu ? ops::inkling2::CutMode::Relu
+                                                                           : ops::inkling2::CutMode::TwoSided;
+        out.site      = ablate->site == AblateParameters::CutSite::PostLayer ? ops::inkling2::CutSite::PostLayer
+                                                                             : ops::inkling2::CutSite::LaneWrite;
+        if (lane == AblateParameters::Lane::Mlp && ablate->has_thinking) {
+            const ops::DirectionCut tcut = ablate->thinking_cut(visit);
+            out.thinking_direction       = tcut.direction;
+            out.thinking_alpha           = tcut.alpha;
+            out.thinking_floor           = ablate->thinking_floor;
+        }
+        return out;
     }
-    // The device bytes of the adapter factors and the sidecar's direction (MemorySummary::adapter_bytes).
+    // The device bytes of the adapter factors and the sidecar's direction(s) (MemorySummary::adapter_bytes).
     [[nodiscard]] std::uint64_t adapter_bytes() const noexcept {
-        return (lora ? lora->factors.bytes : 0) + (ablate ? ablate->direction.bytes : 0);
+        return (lora ? lora->factors.bytes : 0) + (ablate ? ablate->device_bytes() : 0);
     }
 };
 

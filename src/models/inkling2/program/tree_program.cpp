@@ -274,6 +274,7 @@ PendingBatch ProgramImpl::decode_tree(SequenceHandle sequence, const ops::Specul
         }
         if (prefix_) { order_after_cache(call); } // a restore of the lane lands before the shadows read it
         sync_shadows(index, R - 1, F, F + W);
+        tree_source_lane_ = index;
         upload(call);
         const auto T = static_cast<std::size_t>(R * W);
         const runtime::ReasoningBan ban = masks != nullptr ? masks->reasoning_ban(0) : runtime::ReasoningBan{};

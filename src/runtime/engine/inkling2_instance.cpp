@@ -922,24 +922,37 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         resources.chat_template_jinja                 = template_override;
         instance->frontend = models::inkling2::Frontend(resources, frontend_options(*instance->model, options));
     }
-    // --dynamic-ablation on: the sidecar's gate, and the token that ends a message (a gated prompt's probe reads its
-    // last one).
-    if (program.dynamic_ablation) {
-        const auto* ablate = instance->model->ablate();
-        if (ablate == nullptr || !ablate->sidecar.gate) {
-            throw std::invalid_argument("--dynamic-ablation on needs a sidecar with a gate (" +
-                                        options.ablate_sidecar_path.string() +
-                                        " has none; tools/ablate's gate command adds one, docs/ablate.md)");
-        }
+    // --dynamic-ablation on: the sidecar's gate, and the tokens marking user messages and thinking spans.
+    if (const auto* ablate = instance->model->ablate();
+        ablate != nullptr && (program.dynamic_ablation || ablate->sidecar.has_thinking)) {
         const auto& tokenizer = instance->model->resources().tokenizer;
-        const auto* user        = tokenizer->find_added_token("<|message_user|>");
         const auto* end_message = tokenizer->find_added_token("<|end_message|>");
-        if (user == nullptr || end_message == nullptr) {
-            throw std::invalid_argument("--dynamic-ablation: the tokenizer lacks <|message_user|> or <|end_message|>");
+        if (end_message == nullptr) {
+            throw std::invalid_argument("--ablate: the tokenizer lacks <|end_message|>");
         }
-        program.gate_user_token = static_cast<TokenId>(user->id);
-        program.gate_end_token  = static_cast<TokenId>(end_message->id);
-        report_ablation_gate(options, *ablate->sidecar.gate);
+        program.gate_end_token = static_cast<TokenId>(end_message->id);
+        if (ablate->sidecar.has_thinking) {
+            const auto* think_start = tokenizer->find_added_token("<|content_thinking|>");
+            if (think_start == nullptr) {
+                throw std::invalid_argument("--ablate: thinking-channel clamping needs <|content_thinking|> in the tokenizer");
+            }
+            program.gate_think_start_token = static_cast<TokenId>(think_start->id);
+        }
+        if (program.dynamic_ablation) {
+            if (!ablate->sidecar.gate) {
+                throw std::invalid_argument("--dynamic-ablation on needs a sidecar with a gate (" +
+                                            options.ablate_sidecar_path.string() +
+                                            " has none; tools/ablate's gate command adds one, docs/ablate.md)");
+            }
+            const auto* user = tokenizer->find_added_token("<|message_user|>");
+            if (user == nullptr) {
+                throw std::invalid_argument("--dynamic-ablation: the tokenizer lacks <|message_user|>");
+            }
+            program.gate_user_token = static_cast<TokenId>(user->id);
+            report_ablation_gate(options, *ablate->sidecar.gate);
+        }
+    } else if (program.dynamic_ablation) {
+        throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar");
     }
     // This process's device memory (DXGI's local usage where the OS reports it, else the drop in free memory): under
     // --vram-past-budget cudaMemGetInfo stops at the OS budget, so what the Program took read short there.

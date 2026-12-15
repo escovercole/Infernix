@@ -389,9 +389,10 @@ struct ProgramOptions {
     // at its user messages' ends (the gate layers' outputs, on a stock prefill) decide whether its lane is cut: the first
     // that reaches the threshold cuts it, and a cut request prefills again with the cut. Off: --ablate cuts every request.
     // A user message: `gate_user_token` <|message_user|> opens it, `gate_end_token` <|end_message|> ends it.
-    bool dynamic_ablation       = false;
-    TokenId gate_user_token     = -1;
-    TokenId gate_end_token      = -1;
+    bool dynamic_ablation          = false;
+    TokenId gate_user_token        = -1;
+    TokenId gate_end_token         = -1;
+    TokenId gate_think_start_token = -1;
     // --vision (the tower bound in the Parameters): the tower's buffers for images of up to vision_max_cells cells.
     bool vision                    = false;
     std::uint32_t vision_max_cells = 0;

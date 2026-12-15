@@ -84,6 +84,8 @@ struct StateView {
 struct CallPlan {
     std::vector<std::int32_t> tokens, lane, position;
     std::vector<std::int32_t> first;
+    // Optional per-column ablation mode [columns]: 0 = stock, 1 = answer/default, 2 = thinking (u_cot).
+    std::vector<std::uint8_t> cut_mode;
     bool prompt = false;
     // Attention's CTAs are sized for groups of at least this many columns (at most 16): a graph captured from this call
     // then replays for any other split of its columns among its lanes, no lane wider (a DSpark round's per-row widths).
@@ -95,7 +97,8 @@ struct CallPlan {
 // The call's device buffers ([columns][width] rows unless stated).
 struct ForwardBuffers {
     std::int32_t *tokens = nullptr, *lane = nullptr, *position = nullptr, *first = nullptr;
-    std::int32_t* groups = nullptr; // [kMaxAttentionGroups][3]: attention's column groups
+    std::int32_t* groups   = nullptr; // [kMaxAttentionGroups][3]: attention's column groups
+    std::uint8_t* cut_mode = nullptr; // [capacity]: per-column ablation mode (0=off, 1=answer, 2=thinking)
     // A wide call's state copies: each lane's conv ring histories ([lanes][history_words], the image's 192 rings at
     // kHistorySlots rows each) and its sliding visits' staging ring ([lanes][kKvHeads][staging pages][64][128] K
     // and V), with the {ring, history, width} descriptors conv_history reads.
@@ -176,9 +179,12 @@ public:
     // Uploads the call's tokens and column map (synchronous copies) and fixes the call's width.
     void prepare(const CallPlan& call);
     // The same through `staging` (pinned, upload_words() words, unused by any copy still in flight) on `stream`.
-    void upload(const CallPlan& call, std::int32_t* staging, cudaStream_t stream);
+    // Optional `cut_mode` overrides `call.cut_mode` without copying `call`.
+    void upload(const CallPlan& call, std::int32_t* staging, cudaStream_t stream,
+                std::span<const std::uint8_t> cut_mode = {});
     [[nodiscard]] std::size_t upload_words() const noexcept {
-        return 3 * static_cast<std::size_t>(capacity_) + ops::inkling2::kMaxAttentionLanes + 3 * static_cast<std::size_t>(max_groups_);
+        return 3 * static_cast<std::size_t>(capacity_) + ops::inkling2::kMaxAttentionLanes +
+               3 * static_cast<std::size_t>(max_groups_) + (static_cast<std::size_t>(capacity_) + 3) / 4;
     }
     // The columns a call may have (decode and verify calls: at most kMaxForwardColumns).
     [[nodiscard]] std::int32_t capacity() const noexcept { return capacity_; }
@@ -227,8 +233,11 @@ public:
     // --dynamic-ablation on (Program::gate_mask_): `lane_on` is a device byte a lane, which every --ablate cut reads
     // (ops::inkling2::ResidualCut::lane_on). Set once, before any graph captures a call.
     void set_gate_mask(const std::uint8_t* lane_on) noexcept { gate_mask_ = lane_on; }
-    // Whether the next calls run the cut instances (a lane of the call is cut, or a graph captures it, which any lane
-    // may later replay); false: the plain instances, the stock model's bits for every column. Only with a gate mask.
+    // Per-column cut mode (decode-only and/or two-phase thinking-channel clamping): every active cut reads
+    // buffers().cut_mode[t] (uploaded per call via CallPlan::cut_mode). Set once before any graph captures a call.
+    void set_column_cut_mode(bool on) noexcept { use_col_mode_ = on; }
+    // Whether the next calls run the cut instances (a lane/column of the call is cut, or a graph captures it, which any
+    // lane may later replay); false: the plain instances, the stock model's bits for every column.
     void set_cut_call(bool cut) noexcept { cut_call_ = cut; }
     // A gate probe (--dynamic-ablation): while armed, the calls copy each of `layers`' output on its last visit at each
     // column of `columns` to the pinned host rows `host` ([layers][H] BF16, in `layers`' order), on the stream;
@@ -328,6 +337,7 @@ private:
     std::int32_t hidden_column_ = 0;
     std::vector<std::uint8_t> hidden_counts_;
     const std::uint8_t* gate_mask_ = nullptr;
+    bool use_col_mode_             = false;
     bool cut_call_                 = false;
     std::vector<std::uint32_t> gate_layers_;
     std::vector<GateColumn> gate_columns_;

@@ -445,6 +445,116 @@ void lane_case(bool boundary, std::uint32_t seed, int per_lane = 3) {
     cudaFree(on);
 }
 
+// ReLU one-sided clamping, PostLayer residual site (acting on bf16(cand + m) with non-zero cand), and per-column
+// col_mode (0=stock bit-exact, 1=u_ans, 2=u_cot mixed in one call) at both narrow and wide widths against FP64 oracle.
+void relu_post_layer_case(int T, std::uint32_t seed) {
+    std::mt19937 gen(seed);
+    Fixture f(T, gen);
+    const std::size_t n = static_cast<std::size_t>(T) * kH;
+    const std::vector<float> d_ans = down(f.direction, kH);
+    const std::vector<float> d_cot = unit_direction(gen);
+    float* d_cot_dev               = dalloc<float>(kH);
+    up(d_cot_dev, d_cot);
+
+    // Non-zero cand that strongly steers each column's dot(tail_h, d) both above and below the ReLU floor.
+    std::vector<float> cand_host(n);
+    std::normal_distribution<float> norm(0.0F, 0.8F);
+    std::vector<std::uint8_t> mode_host(T);
+    for (int t = 0; t < T; ++t) {
+        mode_host[t] = static_cast<std::uint8_t>(t % 3); // 0=stock, 1=u_ans, 2=u_cot
+        const float sign = ((t / 3) % 2 == 0) ? 4.0F : -4.0F;
+        const auto& dir  = mode_host[t] == 2 ? d_cot : d_ans;
+        for (int h = 0; h < kH; ++h) { cand_host[static_cast<std::size_t>(t) * kH + h] = norm(gen) + sign * dir[h]; }
+    }
+    up(f.cand, cand_host);
+    std::uint8_t* col_mode_dev = dalloc<std::uint8_t>(T);
+    up(col_mode_dev, mode_host);
+
+    ik::FinalArgs a;
+    a.columns  = T;
+    a.map      = f.map();
+    a.tail     = {f.experts, f.cand, f.conv, f.ring_view()};
+    a.tail_out = f.tail_out;
+    a.query    = f.query;
+    a.norm     = f.norm;
+    a.out      = f.x;
+
+    f.clear_ring();
+    ik::final_mix(a, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "plain final_mix (post-layer)");
+    const std::vector<std::uint16_t> plain16 = down(f.tail_out, n);
+    const std::vector<std::uint16_t> plain_x = down(f.x, n);
+    const std::vector<std::uint16_t> ring    = down(f.ring, f.ring_elements());
+    std::vector<float> plain32(n);
+    for (std::size_t i = 0; i < n; ++i) { plain32[i] = canon::bf16_to_f32(plain16[i]); }
+
+    ik::ResidualCut cut;
+    cut.direction          = f.direction;
+    cut.alpha              = 0.85F;
+    cut.col_mode           = col_mode_dev;
+    cut.thinking_direction = d_cot_dev;
+    cut.thinking_alpha     = 1.15F;
+    cut.floor              = 0.5F;
+    cut.thinking_floor     = -0.25F;
+    cut.mode               = ik::CutMode::Relu;
+    cut.site               = ik::CutSite::PostLayer;
+
+    f.clear_ring();
+    ik::final_mix(a, cut, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "post-layer relu col_mode final_mix");
+    const std::vector<std::uint16_t> got16 = down(f.tail_out, n);
+    const std::vector<std::uint16_t> got_x = down(f.x, n);
+    if (down(f.ring, f.ring_elements()) != ring) { fail("post-layer relu altered ring", -1, -1); }
+
+    int stock_cols = 0, untouched_relu_cols = 0, clamped_ans_cols = 0, clamped_cot_cols = 0;
+    for (int t = 0; t < T; ++t) {
+        const std::size_t base = static_cast<std::size_t>(t) * kH;
+        const std::uint8_t m   = mode_host[t];
+        if (m == 0) {
+            ++stock_cols;
+            if (std::memcmp(got16.data() + base, plain16.data() + base, kH * 2) != 0 ||
+                std::memcmp(got_x.data() + base, plain_x.data() + base, kH * 2) != 0) {
+                fail("col_mode=0 not bit-exact with plain", t, -1);
+            }
+            continue;
+        }
+        const auto& dir   = m == 2 ? d_cot : d_ans;
+        const float alpha = m == 2 ? cut.thinking_alpha : cut.alpha;
+        const float flr   = m == 2 ? cut.thinking_floor : cut.floor;
+        double dot = 0.0, mag = 0.0;
+        for (int h = 0; h < kH; ++h) {
+            dot += static_cast<double>(dir[h]) * plain32[base + h];
+            mag += std::abs(static_cast<double>(dir[h]) * plain32[base + h]);
+        }
+        if (dot <= static_cast<double>(flr) - 1e-3) {
+            ++untouched_relu_cols;
+            if (std::memcmp(got16.data() + base, plain16.data() + base, kH * 2) != 0 ||
+                std::memcmp(got_x.data() + base, plain_x.data() + base, kH * 2) != 0) {
+                fail("relu dot <= floor not bit-exact with plain", t, -1);
+            }
+        } else if (dot > static_cast<double>(flr) + 1e-3) {
+            if (m == 2) {
+                ++clamped_cot_cols;
+            } else {
+                ++clamped_ans_cols;
+            }
+            const double excess = dot - static_cast<double>(flr);
+            for (int h = 0; h < kH; ++h) {
+                const float got_v  = canon::bf16_to_f32(got16[base + h]);
+                const double ref   = plain32[base + h] - static_cast<double>(alpha) * excess * dir[h];
+                const double fold  = static_cast<double>(alpha) * std::abs(dir[h]) * std::ldexp(mag, -16);
+                const double bound = std::ldexp(std::abs(ref), -22) + fold + std::ldexp(std::abs(ref) + fold, -8);
+                if (std::abs(got_v - ref) > bound) { fail("post-layer relu outside FP64 criterion", t, h); }
+            }
+        }
+    }
+    if (stock_cols == 0 || untouched_relu_cols == 0 || clamped_ans_cols == 0 || clamped_cot_cols == 0) {
+        fail("relu_post_layer_case missed a branch", T, -1);
+    }
+    cudaFree(col_mode_dev);
+    cudaFree(d_cot_dev);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(inkling2_visit_cut) {
@@ -460,6 +570,8 @@ INFERNIX_OP_TEST(inkling2_visit_cut) {
     lane_case(true, seed++, 75); // 300 columns: the wide kernels' lane masks
     lane_case(false, seed++, 75);
     entry_wide_case(seed++);
+    relu_post_layer_case(18, seed++);  // narrow (entry_kernel)
+    relu_post_layer_case(270, seed++); // wide (entry_wide_kernel)
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

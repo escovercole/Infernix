@@ -534,6 +534,9 @@ struct Lane {
     bool gate_recompute               = false;
     std::uint32_t gate_prefill_tokens = 0;
     std::uint32_t gate_stock_tokens   = 0;
+    // Cached thinking-channel state at `thinking_pos` (for O(1) per-column u_cot/u_ans selection during decode).
+    std::uint32_t thinking_pos        = 0;
+    bool thinking_open                = false;
 };
 
 // A paused request (Program::start_pause): the lane's request as the pause left it (its pins and pages released), the
@@ -984,9 +987,18 @@ private:
         return *p - lane.processed;
     }
     // A probe's score (models/ablate/gate.h).
-    [[nodiscard]] double gate_score(const std::uint16_t* rows) const {
-        return ablate::gate_score(*gate_, rows, c_.hidden_size);
+    [[nodiscard]] double gate_score(const std::uint16_t* rows, bool thinking) const {
+        return ablate::gate_score(*gate_, rows, c_.hidden_size, thinking);
     }
+    // Table lookup key for a user turn: mixes `thinking` under Conjunction because per-layer thresholds differ by form.
+    [[nodiscard]] std::uint64_t gate_turn_key(std::uint64_t key, bool thinking) const noexcept {
+        if (gate_ != nullptr && gate_->rule == artifact::AblateSidecar::GateRule::Conjunction) {
+            return key ^ (thinking ? 0x517cc1b727220a95ULL : 0x9e3779b97f4a7c15ULL);
+        }
+        return key;
+    }
+    // Whether `lane` is inside <|content_thinking|> immediately before generated position `pos` (>= prompt_tokens).
+    [[nodiscard]] bool lane_thinking_before(Lane& lane, std::uint32_t pos) const noexcept;
     // The decisions of the lanes the call just run probed (lane lanes[s]'s row at gate_row(s)): the stream is
     // synchronized, each lane's gate committed (Cut when its score reaches the threshold). Returns how many were cut.
     std::uint32_t decide_gates(std::span<const std::uint32_t> lanes);
@@ -2034,6 +2046,10 @@ private:
     GateTable gate_table_; // record_gate: the highest score of a prompt's user turns through one, by its key
     DeviceBuffer gate_mask_;
     std::optional<PinnedHostBuffer> gate_host_;
+    bool decode_only_  = false; // sidecar clamps decode/continuation tokens only (prefill runs stock, no restart_cut)
+    bool use_col_mode_ = false; // sidecar uses per-column cut_mode (decode_only or two-phase thinking_direction)
+    std::uint32_t tree_source_lane_ = 0; // active logical lane during a tree verify call
+    std::vector<std::uint8_t> cut_mode_scratch_;
     bool call_cut_  = false;
     bool score_cut_ = false;
     StateView view_;
