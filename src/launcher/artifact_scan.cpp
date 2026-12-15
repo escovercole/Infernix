@@ -1099,14 +1099,14 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
         }
         return true;
     };
-    std::uint64_t shared_cut = 0;
+    std::uint64_t shared_cut = 0, residual_cut = 0;
     if (!lane("alpha_attn_per_layer", result.attn_layers) || !lane("alpha_mlp_per_layer", result.mlp_layers) ||
-        !lane("alpha_per_layer", shared_cut)) {
+        !lane("alpha_per_layer", shared_cut) || !lane("alpha_residual_per_layer", residual_cut)) {
         issue = "ablation sidecar: an alpha table is not layer indices with numbers";
         return std::nullopt;
     }
     result.attn_layers += shared_cut;
-    result.mlp_layers += shared_cut;
+    result.mlp_layers += shared_cut + residual_cut;
     if (result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
     result.artifact_id = text(sidecar, "artifact_id");
     const auto gate    = sidecar.find("gate");

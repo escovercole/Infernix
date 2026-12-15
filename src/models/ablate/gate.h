@@ -19,10 +19,15 @@ namespace infernix::models::ablate {
 
 using Gate = artifact::AblateSidecar::Gate;
 
-// A probe's score: for each gate layer in order, its row's dot with the BF16 hidden state `rows` ([layers][hidden], in
-// the gate's layer order) summed in FP64 in index order (each product exact), times its weight, added in FP64
-// (tools/ablate's calibration computes the same sums). A non-finite hidden state gives a non-finite score.
-[[nodiscard]] double gate_score(const Gate& gate, const std::uint16_t* rows, std::uint32_t hidden) noexcept;
+// A probe's score:
+// - WeightedSum: sum_i weights[i] * dot(row i, h_i) in FP64 (each dot over the BF16 values in index order).
+// - Conjunction: min_i (dot(row i, h_i) - layer_thresholds(thinking)[i]) in FP64 (fires when > 0).
+// A non-finite hidden state gives a non-finite score.
+[[nodiscard]] double gate_score(const Gate& gate, const std::uint16_t* rows, std::uint32_t hidden,
+                                bool thinking) noexcept;
+[[nodiscard]] inline double gate_score(const Gate& gate, const std::uint16_t* rows, std::uint32_t hidden) noexcept {
+    return gate_score(gate, rows, hidden, false);
+}
 
 // A cut request's prefix-cache block extra: the frontend's (0 without images) mixed with the cut's tag (splitmix64's
 // finalizer), so a cut request's blocks and snapshots are never a stock request's, and the reverse.

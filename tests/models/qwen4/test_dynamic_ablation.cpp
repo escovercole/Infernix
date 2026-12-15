@@ -291,6 +291,49 @@ void request_gate() {
     }
 }
 
+void conjunction_gate() {
+    constexpr std::uint32_t H = 64;
+    ab::Gate g = make_gate(H);
+    g.rule     = infernix::artifact::AblateSidecar::GateRule::Conjunction;
+    g.weights.clear();
+    std::vector<std::uint16_t> rows(g.layers.size() * H);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        rows[i] = bf16_bits(std::ldexp(static_cast<float>(static_cast<int>(i % 127) - 63) / 64.0F, 0));
+    }
+    std::vector<double> dots(g.layers.size(), 0.0);
+    for (std::size_t r = 0; r < g.layers.size(); ++r) {
+        for (std::uint32_t h = 0; h < H; ++h) {
+            dots[r] += static_cast<double>(g.direction[r * H + h]) * bf16_value(rows[r * H + h]);
+        }
+    }
+    // Off thresholds: all below dots -> positive min margin -> triggers.
+    g.layer_thresholds_off = {dots[0] - 0.5, dots[1] - 0.25, dots[2] - 0.75};
+    // On thresholds: layer 1 at dot -> 0.0 margin -> does not trigger (strict > 0).
+    g.layer_thresholds_on = {dots[0] - 0.5, dots[1], dots[2] - 0.75};
+
+    const double off_score = ab::gate_score(g, rows.data(), H, false);
+    const double on_score  = ab::gate_score(g, rows.data(), H, true);
+    check(off_score == 0.25 && g.triggered(off_score, false), "conjunction score is exact min_i(dot_i - t_i) and triggers > 0");
+    check(on_score == 0.0 && !g.triggered(on_score, true), "conjunction at boundary 0.0 does not trigger");
+
+    // Persistence digest must distinguish rule, scope, and layer_thresholds.
+    ab::GateTable t;
+    t.put(7, off_score);
+    const auto bytes = ab::save_gate_scores(g, t);
+    ab::GateTable back;
+    check(ab::load_gate_scores(g, bytes, back) == 1, "conjunction gate scores round-trip");
+    ab::Gate changed = g;
+    changed.layer_thresholds_on[0] += 0.1;
+    ab::GateTable none;
+    check(ab::load_gate_scores(changed, bytes, none) == 0, "changed conjunction layer_thresholds invalidate cached scores");
+    changed       = g;
+    changed.scope = infernix::artifact::AblateSidecar::GateScope::FinalPromptToken;
+    check(ab::load_gate_scores(changed, bytes, none) == 0, "changed gate scope invalidates cached scores");
+
+    rows[H + 3] = 0x7FC0; // NaN on layer 1
+    check(!std::isfinite(ab::gate_score(g, rows.data(), H, false)), "conjunction propagates NaN on any layer");
+}
+
 } // namespace
 
 int main() {
@@ -302,6 +345,7 @@ int main() {
     turns();
     last_user_end_in_prompt();
     request_gate();
+    conjunction_gate();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

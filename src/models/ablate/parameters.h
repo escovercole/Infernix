@@ -24,17 +24,31 @@ struct AblateVisit {
 // two cuts, as a LoRA adapter's factors are a Qwen3.5 Parameters' (qwen3_5::execution::prepare_lora). The Parameters of
 // a Model loaded without --ablate hold none.
 struct AblateParameters {
-    using Lane = artifact::AblateSidecar::Lane;
+    using Lane      = artifact::AblateSidecar::Lane;
+    using ClampMode = artifact::AblateSidecar::ClampMode;
+    using CutSite   = artifact::AblateSidecar::CutSite;
 
     DeviceBuffer direction;                              // FP32 [rows, H]: one shared row, or one per layer
-    std::vector<std::array<ops::DirectionCut, 2>> cuts; // [visit][Lane]: inactive where the lane is uncut
+    DeviceBuffer thinking_direction;                     // optional FP32 [rows, H] for thinking-channel clamp (u_cot)
+    std::vector<std::array<ops::DirectionCut, 2>> cuts;  // [visit][Lane]: inactive where the lane is uncut
+    std::vector<ops::DirectionCut> thinking_cuts;        // [visit]: inactive where the thinking channel is uncut
+    ClampMode clamp      = ClampMode::TwoSided;
+    CutSite site         = CutSite::LaneWrite;
+    bool decode_only     = false;
+    bool has_thinking    = false;
+    float floor          = 0.0F;
+    float thinking_floor = 0.0F;
 
     // A visit's cut (on a model without a loop, the visit is the layer).
     [[nodiscard]] ops::DirectionCut cut(std::uint32_t visit, Lane lane) const noexcept {
         return visit < cuts.size() ? cuts[visit][static_cast<std::size_t>(lane)] : ops::DirectionCut{};
     }
+    [[nodiscard]] ops::DirectionCut thinking_cut(std::uint32_t visit) const noexcept {
+        return visit < thinking_cuts.size() ? thinking_cuts[visit] : ops::DirectionCut{};
+    }
     // True when the sidecar cuts this visit's lane (the forward then forms the lane's output before the residual add).
     [[nodiscard]] bool cuts_lane(std::uint32_t visit, Lane lane) const noexcept { return cut(visit, lane).active(); }
+    [[nodiscard]] std::uint64_t device_bytes() const noexcept { return direction.bytes + thinking_direction.bytes; }
 };
 
 // Each visit's two alphas ([visit][Lane]) in `visits`' order; one visit a layer, in order, when `visits` is empty.
@@ -43,8 +57,10 @@ struct AblateParameters {
 
 // The device direction and cuts of `binding` (nullopt without one), checked against the model's geometry. `visits` is
 // the forward's visit order for a model that runs some layers more than once (empty: one visit a layer, in order).
+// `allow_extended`: whether the model implements relu/post-layer/decode-only/thinking/conjunction sidecars (Inkling 2).
 [[nodiscard]] std::optional<AblateParameters> prepare_ablate(const AblateSidecarBinding* binding, std::uint32_t layers,
                                                              std::uint32_t hidden_size,
-                                                             std::span<const AblateVisit> visits = {});
+                                                             std::span<const AblateVisit> visits = {},
+                                                             bool allow_extended = false);
 
 } // namespace infernix::models

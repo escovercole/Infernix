@@ -44,20 +44,42 @@ AblateSidecarBinding bind_ablate(const std::filesystem::path& path, std::uint32_
 
 std::string AblateSidecarBinding::describe() const {
     using Lane = artifact::AblateSidecar::Lane;
-    std::string line = std::string(sidecar.per_layer_direction ? "a per-layer direction" : "one shared direction") +
-                       ", attn lane " + lane_summary(sidecar, Lane::Attn) + ", mlp lane " +
-                       lane_summary(sidecar, Lane::Mlp);
+    std::string line = std::string(sidecar.per_layer_direction ? "a per-layer direction" : "one shared direction");
+    if (sidecar.site == artifact::AblateSidecar::CutSite::PostLayer) {
+        line += ", post-layer residual " + lane_summary(sidecar, Lane::Mlp);
+    } else {
+        line += ", attn lane " + lane_summary(sidecar, Lane::Attn) + ", mlp lane " + lane_summary(sidecar, Lane::Mlp);
+    }
+    if (sidecar.clamp == artifact::AblateSidecar::ClampMode::Relu) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), ", relu clamp (floor %.6g)", static_cast<double>(sidecar.floor));
+        line += buf;
+    }
+    if (sidecar.decode_only) { line += ", decode-only"; }
+    if (sidecar.has_thinking) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), ", thinking %u layers (floor %.6g)", sidecar.thinking_layers_cut(),
+                      static_cast<double>(sidecar.thinking_floor));
+        line += buf;
+    }
     if (!sidecar.generation.empty()) { line += "; " + sidecar.generation; }
     if (const auto& gate = sidecar.gate) {
-        char tau[96];
-        std::snprintf(tau, sizeof(tau), "thresholds %.6g (thinking off) / %.6g (on)", gate->threshold_off,
-                      gate->threshold_on);
         const std::string layers = gate->layers.size() == 1
                                        ? "layer " + std::to_string(gate->layers.front())
                                        : "layers " + std::to_string(gate->layers.front()) + "-" +
                                              std::to_string(gate->layers.back()) + " (" +
                                              std::to_string(gate->layers.size()) + ")";
-        line += "; gate: " + layers + ", " + tau + " (" + gate->calibration + ")";
+        const std::string scope  = gate->scope == artifact::AblateSidecar::GateScope::FinalPromptToken
+                                       ? ", final-prompt-token"
+                                       : "";
+        if (gate->rule == artifact::AblateSidecar::GateRule::Conjunction) {
+            line += "; gate: conjunction " + layers + scope + " (" + gate->calibration + ")";
+        } else {
+            char tau[96];
+            std::snprintf(tau, sizeof(tau), "thresholds %.6g (thinking off) / %.6g (on)", gate->threshold_off,
+                          gate->threshold_on);
+            line += "; gate: " + layers + ", " + tau + scope + " (" + gate->calibration + ")";
+        }
     }
     return line;
 }

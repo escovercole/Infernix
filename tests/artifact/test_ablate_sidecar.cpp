@@ -470,6 +470,84 @@ int main() {
         threw(try_load(t.dir, s), r.want, r.label);
     }
 
+    // --- Famelos runtime clamping extensions (ReLU, post-layer residual, decode-only, thinking, conjunction gate) ---
+    std::printf("\nextended implant features\n");
+    {
+        Scratch t("implant-full");
+        TensorSpec dir_cot = direction(kLayers);
+        dir_cot.name       = "direction_thinking";
+        const std::string cfg =
+            R"({"generation":{"source":"test: famelos implant"},)"
+            R"("alpha_residual_per_layer":{"1":[0.0,0.0,1.0],"3":0.6},)"
+            R"("alpha_thinking_per_layer":{"1":[0.0,0.0,1.0],"3":1.0},)"
+            R"("clamp":"relu","floor":0.25,"thinking_floor":-0.1,"decode_only":true,)"
+            R"("gate":{"rule":"conjunction","scope":"final_prompt_token","layers":[1,2],)"
+            R"("layer_thresholds":{"off":[0.3,0.4],"on":[0.5,0.6]},"calibration":"p95+0.22*gap"}})";
+        write_sidecar(t.dir, cfg, {direction(kLayers), gate_rows(), dir_cot});
+        const std::string err = try_load(t.dir, s, kLooped);
+        check(err.empty(), "full implant sidecar loads" + (err.empty() ? "" : "  [got: " + err + "]"));
+        check(s.uses_extended_features(), "reports uses_extended_features()");
+        check(s.clamp == AblateSidecar::ClampMode::Relu && s.site == AblateSidecar::CutSite::PostLayer,
+              "clamp=Relu and site=PostLayer");
+        check(s.decode_only && s.floor == 0.25F && s.thinking_floor == -0.1F, "decode_only and floors parsed");
+        check(s.alpha_for(1, Lane::Mlp, 0) == 0.0F && s.alpha_for(1, Lane::Mlp, 2) == 1.0F &&
+                  s.alpha_for(3, Lane::Mlp, 0) == 0.6F && s.alpha_for(1, Lane::Attn, 2) == 0.0F,
+              "alpha_residual_per_layer populates post-layer residual betas only");
+        check(s.has_thinking && s.per_layer_thinking_direction && s.thinking_layers_cut() == 2 &&
+                  s.alpha_thinking_for(1, 2) == 1.0F && s.alpha_thinking_for(3, 0) == 1.0F,
+              "direction_thinking and alpha_thinking_per_layer load cleanly");
+        check(s.gate.has_value() && s.gate->rule == AblateSidecar::GateRule::Conjunction &&
+                  s.gate->scope == AblateSidecar::GateScope::FinalPromptToken &&
+                  s.gate->layer_thresholds(false) == std::vector<double>{0.3, 0.4} &&
+                  s.gate->layer_thresholds(true) == std::vector<double>{0.5, 0.6} &&
+                  s.gate->threshold(false) == 0.0 && s.gate->triggered(1e-6, true) && !s.gate->triggered(0.0, true),
+              "conjunction gate with per-layer thresholds and final_prompt_token scope");
+    }
+    {
+        Scratch t("implant-rejects");
+        TensorSpec dir_cot = direction(1);
+        dir_cot.name       = "direction_thinking";
+        for (const GateRefusal& r : std::vector<GateRefusal>{
+                 {"res-mix",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"alpha_mlp_per_layer":{"2":1.0}})",
+                  {direction(1)}, "name a site once", "alpha_residual_per_layer cannot mix with lane tables"},
+                 {"bad-clamp",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"clamp":"softplus"})",
+                  {direction(1)}, "clamp", "unknown clamp mode is refused"},
+                 {"bad-decode",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"decode_only":"yes"})",
+                  {direction(1)}, "decode_only", "non-bool decode_only is refused"},
+                 {"cot-no-tensor",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"alpha_thinking_per_layer":{"1":1.0}})",
+                  {direction(1)}, "direction_thinking", "alpha_thinking_per_layer without tensor is refused"},
+                 {"cot-orphan",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0}})",
+                  {direction(1), dir_cot}, "alpha_thinking_per_layer", "orphan direction_thinking tensor is refused"},
+                 {"conj-no-lt",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"gate":{"rule":"conjunction","layers":[1,2],"thresholds":{"off":1,"on":2},"calibration":"c"}})",
+                  {direction(1), gate_rows()}, "layer_thresholds", "conjunction gate without layer_thresholds is refused"},
+                 {"conj-weights",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"gate":{"rule":"conjunction","layers":[1,2],"weights":[1,1],"layer_thresholds":{"off":[1,1],"on":[2,2]},"calibration":"c"}})",
+                  {direction(1), gate_rows()}, "weights", "conjunction gate with weights is refused"},
+                 {"conj-len",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"gate":{"rule":"conjunction","layers":[1,2],"layer_thresholds":{"off":[1],"on":[2,2]},"calibration":"c"}})",
+                  {direction(1), gate_rows()}, "layer_thresholds", "conjunction gate with mismatched threshold count is refused"},
+                 {"ws-lt",
+                  R"({"generation":{"source":"t"},"alpha_mlp_per_layer":{"1":1.0},"gate":{"rule":"weighted_sum","layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"layer_thresholds":{"off":[1,1],"on":[2,2]},"calibration":"c"}})",
+                  {direction(1), gate_rows()}, "conjunction", "weighted_sum gate with layer_thresholds is refused"},
+                 {"bad-rule",
+                  R"({"generation":{"source":"t"},"alpha_mlp_per_layer":{"1":1.0},"gate":{"rule":"majority","layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"calibration":"c"}})",
+                  {direction(1), gate_rows()}, "gate.rule", "unknown gate.rule is refused"},
+                 {"bad-scope",
+                  R"({"generation":{"source":"t"},"alpha_mlp_per_layer":{"1":1.0},"gate":{"scope":"every_token","layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"calibration":"c"}})",
+                  {direction(1), gate_rows()}, "gate.scope", "unknown gate.scope is refused"},
+             }) {
+            Scratch sub(r.tag);
+            write_sidecar(sub.dir, r.config, r.tensors);
+            threw(try_load(sub.dir, s), r.want, r.label);
+        }
+    }
+
     std::printf("\n%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
