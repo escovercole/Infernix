@@ -396,9 +396,6 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
         sidecar.thinking_floor = static_cast<float>(cfg.at("thinking_floor").get<double>());
     }
     if (has_thinking_tensor) {
-        if (sidecar.site != CutSite::PostLayer) {
-            fail("direction_thinking currently requires alpha_residual_per_layer (post-layer residual clamping)");
-        }
         sidecar.has_thinking = true;
         sidecar.alpha_thinking.resize(n_layers);
         for (std::uint32_t l = 0; l < n_layers; ++l) { sidecar.alpha_thinking[l].assign(sidecar.passes[l], 0.0F); }

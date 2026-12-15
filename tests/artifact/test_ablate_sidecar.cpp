@@ -504,6 +504,23 @@ int main() {
               "conjunction gate with per-layer thresholds and final_prompt_token scope");
     }
     {
+        Scratch t("implant-lanewrite-thinking");
+        TensorSpec dir_cot = direction(kLayers);
+        dir_cot.name       = "direction_thinking";
+        const std::string cfg =
+            R"({"generation":{"source":"test: lanewrite thinking blend"},)"
+            R"("alpha_per_layer":{"1":[1.75,1.75,1.75],"3":1.75},)"
+            R"("alpha_thinking_per_layer":{"1":[1.75,1.75,1.75],"3":1.75},)"
+            R"("clamp":"relu","floor":0.0,"thinking_floor":0.0,"decode_only":false})";
+        write_sidecar(t.dir, cfg, {direction(kLayers), dir_cot});
+        const std::string err = try_load(t.dir, s, kLooped);
+        check(err.empty(), "LaneWrite sidecar with direction_thinking loads" + (err.empty() ? "" : "  [got: " + err + "]"));
+        check(s.site == AblateSidecar::CutSite::LaneWrite && s.clamp == AblateSidecar::ClampMode::Relu && !s.decode_only,
+              "LaneWrite + ReLU + prefill/decode parsed");
+        check(s.has_thinking && s.alpha_thinking_for(1, 0) == 1.75F && s.alpha_thinking_for(3, 0) == 1.75F,
+              "LaneWrite thinking alphas parsed per pass");
+    }
+    {
         Scratch t("implant-rejects");
         TensorSpec dir_cot = direction(1);
         dir_cot.name       = "direction_thinking";

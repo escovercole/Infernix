@@ -131,7 +131,9 @@ struct Parameters {
                                                                            : ops::inkling2::CutMode::TwoSided;
         out.site      = ablate->site == AblateParameters::CutSite::PostLayer ? ops::inkling2::CutSite::PostLayer
                                                                              : ops::inkling2::CutSite::LaneWrite;
-        if (lane == AblateParameters::Lane::Mlp && ablate->has_thinking) {
+        if (ablate->has_thinking &&
+            (lane == AblateParameters::Lane::Mlp ||
+             (ablate->site == AblateParameters::CutSite::LaneWrite && cut.alpha > 0.0F))) {
             const ops::DirectionCut tcut = ablate->thinking_cut(visit);
             out.thinking_direction       = tcut.direction;
             out.thinking_alpha           = tcut.alpha;

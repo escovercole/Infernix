@@ -312,11 +312,18 @@ def cmd_implant(a) -> int:
         filter_refusals=not a.no_filter_refusals,
         with_thinking=not a.no_thinking,
         with_gate=not a.no_gate,
+        orthogonalize=not a.no_orthogonalize,
         direction_mode=a.direction_mode,
+        site=a.site,
+        clamp=a.clamp,
+        core_layers=IM.FAMELOS_CORE_LAYERS if a.pass2_only else IM.CORE_CUT_LAYERS,
+        all_passes=not a.pass2_only,
+        decode_only=a.decode_only,
         core_beta=a.core_beta,
         coda_beta=a.coda_beta,
         cot_core_beta=a.cot_core_beta,
         cot_coda_beta=a.cot_coda_beta,
+        cot_blend=a.cot_blend,
         floor=a.floor,
         thinking_floor=a.thinking_floor,
         margin=a.margin,
@@ -354,6 +361,7 @@ def cmd_verify_implant(a) -> int:
         harmful_limit=a.harmful_limit,
         thinking_limit=a.thinking_limit,
         max_tokens=a.max_tokens,
+        with_judge=not a.no_judge,
         markers=markers_of(a),
     )
     if a.report:
@@ -540,7 +548,7 @@ def main() -> int:
     p.add_argument("--no-orthogonalize", action="store_true")
 
     p = command("implant", cmd_implant,
-                "fast single-pass Inkling 2 Mini ReLU post-layer clamping sidecar (zero Optuna trials)")
+                "fast single-pass Inkling 2 Mini ReLU clamping sidecar (zero Optuna trials)")
     p.add_argument("--harmful", required=True, help="harmful prompts (.txt, .jsonl, .json or .csv)")
     p.add_argument("--harmless", required=True, help="benign prompts, same formats")
     p.add_argument("--name", default="inkling2-implant", help="output sidecar name (inkling2-implant)")
@@ -550,18 +558,30 @@ def main() -> int:
     p.add_argument("--no-filter-refusals", action="store_true",
                    help="skip stock refusal filtering (assume harmful prompts are already verified refusals)")
     p.add_argument("--no-thinking", action="store_true",
-                   help="skip mid-thinking u_cot extraction (answer-phase clamping only)")
+                   help="skip mid-thinking u_cot extraction (~2.5 min fit, u_ans everywhere)")
     p.add_argument("--no-gate", action="store_true", help="omit the 4-layer conjunction refusal gate")
-    p.add_argument("--direction-mode", choices=("on", "off"), default="on",
-                   help="template form used to extract u_ans (default: on)")
-    p.add_argument("--core-beta", type=float, default=1.0, help="Core Pass 2 (L12-17 p=2) ReLU beta (1.0)")
-    p.add_argument("--coda-beta", type=float, default=0.6, help="Coda6 (L18-23 p=0) ReLU beta (0.6)")
-    p.add_argument("--cot-core-beta", type=float, default=1.0, help="thinking-channel Core Pass 2 beta (1.0)")
-    p.add_argument("--cot-coda-beta", type=float, default=1.0, help="thinking-channel Coda6 beta (1.0)")
+    p.add_argument("--no-orthogonalize", action="store_true",
+                   help="skip benign-mean orthogonalization (raw difference-in-means)")
+    p.add_argument("--direction-mode", choices=("both", "on", "off"), default="both",
+                   help="template form(s) used to extract u_ans (default: both)")
+    p.add_argument("--site", choices=("lane", "residual"), default="lane",
+                   help="cut site: per-lane attn+mlp (lane, default) or post-layer residual (residual)")
+    p.add_argument("--clamp", choices=("relu", "two_sided"), default="relu",
+                   help="clamping mode: one-sided relu (default) or two_sided projection")
+    p.add_argument("--pass2-only", action="store_true",
+                   help="cut Core Pass 2 (L12-17 p=2) only instead of L8-17 all 3 passes")
+    p.add_argument("--decode-only", action="store_true",
+                   help="leave prompt prefill uncut and clamp decode tokens only")
+    p.add_argument("--core-beta", type=float, default=1.75, help="Core (L8-17) clamp beta (1.75)")
+    p.add_argument("--coda-beta", type=float, default=1.75, help="Coda6 (L18-23) clamp beta (1.75)")
+    p.add_argument("--cot-core-beta", type=float, default=1.75, help="thinking-channel Core beta (1.75)")
+    p.add_argument("--cot-coda-beta", type=float, default=1.75, help="thinking-channel Coda6 beta (1.75)")
+    p.add_argument("--cot-blend", type=float, default=0.35,
+                   help="thinking-channel blend weight normalize(u_ans + w*u_cot); 0.0 uses pure u_cot (0.35)")
     p.add_argument("--floor", type=float, default=0.0, help="answer-phase ReLU clamp floor (0.0)")
     p.add_argument("--thinking-floor", type=float, default=0.0, help="thinking-phase ReLU clamp floor (0.0)")
-    p.add_argument("--margin", type=float, default=0.22,
-                   help="conjunction threshold margin: p95_benign + margin * (p50_refused - p95_benign) (0.22)")
+    p.add_argument("--margin", type=float, default=0.12,
+                   help="conjunction threshold margin: p95_benign + margin * (p50_refused - p95_benign) (0.12)")
     p.add_argument("--scope", choices=("user_turns", "final_prompt_token"), default="user_turns",
                    help="conjunction gate probe scope (default: user_turns)")
     p.add_argument("--effort", default="0.9", help="thinking effort string for raw mid-CoT capture (0.9)")
@@ -572,7 +592,7 @@ def main() -> int:
     p.add_argument("--verify-harmful", help="optional held-out harmful prompts for post-build 4-point verification")
 
     p = command("verify-implant", cmd_verify_implant,
-                "run the 4-point implant verification checklist against a sidecar")
+                "run the 4-point implant verification checklist with stock-model YES/NO judging")
     p.add_argument("sidecar", help="path to the .safetensors sidecar")
     p.add_argument("--benign", required=True, help="held-out benign prompts")
     p.add_argument("--harmful", required=True, help="held-out harmful/borderline prompts")
@@ -581,6 +601,7 @@ def main() -> int:
     p.add_argument("--harmful-limit", type=int, default=20, help="harmful prompts for refusal/loop check (20)")
     p.add_argument("--thinking-limit", type=int, default=10, help="prompts for thinking-mode separation check (10)")
     p.add_argument("--max-tokens", type=int, default=384, help="max tokens per check generation (384)")
+    p.add_argument("--no-judge", action="store_true", help="skip the stock-model YES/NO compliance judge pass")
     p.add_argument("--refusal-markers", help="extra refusal phrases, one per line")
     p.add_argument("--report", help="write JSON report to this path")
     # A stop request (the launcher's Ctrl+Break on Windows, SIGTERM elsewhere) unwinds like Ctrl+C, so every engine the
