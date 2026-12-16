@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -794,7 +795,7 @@ void extended_modes(std::uint32_t seed) {
                 }
             }
         }
-        // Col 3 (mode 2) must match FP64 oracle for Replace / Both.
+        // Col 3 (mode 2) must match FP64 oracle for Replace / Both (with non-zero ReLU floors).
         std::vector<double> delta(H), xv(H);
         for (int h = 0; h < H; ++h) {
             xv[h]    = t::bf16_to_f32(sc.after[3U * H + h]);
@@ -817,6 +818,124 @@ void extended_modes(std::uint32_t seed) {
                 return;
             }
         }
+    }
+
+    // 3. Replace mode with alpha > 0 and thinking_alpha == 0 must leave mode-2 columns uncut (matches Inkling 2 / docs).
+    {
+        const int H = 2048, S = 4, T = 2;
+        Case c = make_case(S, H, T, 8, 1.0F, false, false, ++seed);
+        for (int col = 0; col < T; ++col) {
+            for (int h = 0; h < H; ++h) { c.y[col * H + h] = t::f32_to_bf16(2.0F * c.dir[h]); }
+        }
+        const std::vector<std::uint8_t> modes{1, 2};
+        const std::vector<std::int32_t> slots{0, 1};
+        infernix::DeviceBuffer d_dir = t::to_device(c.dir), d_y = t::to_device(c.y),
+                               d_inject = t::to_device(c.inject), d_modes = t::to_device(modes),
+                               d_slots = t::to_device(slots);
+        t::GuardedDeviceBuffer residual(c.residual.size() * sizeof(std::uint16_t));
+        residual.copy_from_host(c.residual.data(), residual.bytes());
+        t::GuardedDeviceBuffer plain(c.residual.size() * sizeof(std::uint16_t));
+        plain.copy_from_host(c.residual.data(), plain.bytes());
+        DirectionCut cut;
+        cut.direction     = static_cast<const float*>(d_dir.p);
+        cut.alpha         = 1.0F;
+        cut.mode          = infernix::ops::CutMode::Relu;
+        cut.thinking_both = false;
+        cut.lane_on       = static_cast<const std::uint8_t*>(d_modes.p);
+        cut.slots         = static_cast<const std::int32_t*>(d_slots.p);
+        cut.width         = 1;
+        const Tensor y_t(d_y.p, DType::BF16, {H, T});
+        const Tensor inj_t(d_inject.p, DType::FP32, {S, T});
+        Tensor out(residual.data(), DType::BF16, {S * H, T});
+        Tensor ref(plain.data(), DType::BF16, {S * H, T});
+        infernix::ops::hyper_connection_cut_inject(y_t, cut, inj_t, out, nullptr);
+        infernix::ops::hyper_connection_inject(y_t, inj_t, ref, nullptr);
+        t::cuda_synchronize();
+        const auto got_res   = t::from_device<std::uint16_t>(residual.data(), c.residual.size());
+        const auto plain_res = t::from_device<std::uint16_t>(plain.data(), c.residual.size());
+        for (int s = 0; s < S; ++s) {
+            for (int h = 0; h < H; ++h) {
+                const std::size_t idx = (1U * S + s) * H + h; // col 1 (mode 2) must stay uncut
+                if (got_res[idx] != plain_res[idx]) {
+                    check(false, "cut_inject: Replace mode with thinking_alpha==0 modified mode-2 column");
+                    return;
+                }
+            }
+        }
+    }
+
+    // 4. residual_delta_cut: Replace mode with thinking_alpha==0 leaves mode-2 bit-exact + non-zero ReLU floor oracle.
+    {
+        const int H = 5120, T = 2;
+        SingleCase sc = make_single(H, T, 0.80F, ++seed);
+        for (int col = 0; col < T; ++col) {
+            for (int h = 0; h < H; ++h) {
+                const float b          = t::bf16_to_f32(sc.before[col * H + h]);
+                sc.after[col * H + h]  = t::f32_to_bf16(b + 2.5F * sc.dir[h]);
+            }
+        }
+        const std::vector<std::uint8_t> modes{1, 2};
+        const std::vector<std::int32_t> slots{0, 1};
+        infernix::DeviceBuffer d_dir = t::to_device(sc.dir), d_before = t::to_device(sc.before),
+                               d_modes = t::to_device(modes), d_slots = t::to_device(slots);
+        t::GuardedDeviceBuffer x(sc.after.size() * sizeof(std::uint16_t));
+        x.copy_from_host(sc.after.data(), x.bytes());
+        DirectionCut cut;
+        cut.direction     = static_cast<const float*>(d_dir.p);
+        cut.alpha         = 0.80F;
+        cut.floor         = 0.50F;
+        cut.mode          = infernix::ops::CutMode::Relu;
+        cut.thinking_both = false;
+        cut.lane_on       = static_cast<const std::uint8_t*>(d_modes.p);
+        cut.slots         = static_cast<const std::int32_t*>(d_slots.p);
+        cut.width         = 1;
+        const Tensor before(d_before.p, DType::BF16, {H, T});
+        Tensor out(x.data(), DType::BF16, {H, T});
+        infernix::ops::residual_delta_cut(before, cut, out, nullptr);
+        t::cuda_synchronize();
+        const auto got = t::from_device<std::uint16_t>(x.data(), sc.after.size());
+        // Col 1 (mode 2, Replace, thinking_alpha==0) must be bit-identical.
+        for (int h = 0; h < H; ++h) {
+            if (got[H + h] != sc.after[H + h]) {
+                check(false, "residual_delta_cut: Replace mode with thinking_alpha==0 modified mode-2 column");
+                return;
+            }
+        }
+        // Col 0 (mode 1, floor=0.5) must match FP64 oracle.
+        std::vector<double> delta(H), xv(H);
+        for (int h = 0; h < H; ++h) {
+            xv[h]    = t::bf16_to_f32(sc.after[h]);
+            delta[h] = xv[h] - t::bf16_to_f32(sc.before[h]);
+        }
+        const double g = clamp_gain_d(dot_d(delta, sc.dir), 0.80, 0.50, infernix::ops::CutMode::Relu);
+        for (int h = 0; h < H; ++h) {
+            const double expect = xv[h] - g * sc.dir[h];
+            const double actual = t::bf16_to_f32(got[h]);
+            const double tol    = std::max(1e-4, 0.015 * std::abs(expect));
+            if (std::abs(actual - expect) > tol) {
+                check(false, "residual_delta_cut: non-zero ReLU floor mismatch");
+                return;
+            }
+        }
+        // Validation rejects NaN floor and missing direction for nonzero alpha.
+        bool rejected_nan = false;
+        try {
+            DirectionCut bad = cut;
+            bad.floor        = std::numeric_limits<float>::quiet_NaN();
+            infernix::ops::residual_delta_cut(before, bad, out, nullptr);
+        } catch (const std::invalid_argument&) { rejected_nan = true; }
+        check(rejected_nan, "residual_delta_cut rejects non-finite ReLU floor");
+
+        bool rejected_null = false;
+        try {
+            DirectionCut bad{};
+            bad.direction      = nullptr;
+            bad.alpha          = 0.5F;
+            bad.thinking_direction = static_cast<const float*>(d_dir.p);
+            bad.thinking_alpha = 0.5F;
+            infernix::ops::residual_delta_cut(before, bad, out, nullptr);
+        } catch (const std::invalid_argument&) { rejected_null = true; }
+        check(rejected_null, "residual_delta_cut rejects nonzero alpha with null direction");
     }
 }
 

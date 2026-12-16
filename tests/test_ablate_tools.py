@@ -1333,5 +1333,54 @@ def test_implant_qwen_profiles_and_orthogonalize(tmp_path: Path) -> None:
     assert IM.parse_layer_spec("14-16,20,22-23") == (14, 15, 16, 20, 22, 23)
 
 
+def test_implant_edge_cases_same_cut_and_judge_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Covers review fixes: same_cut on extended v3 fields, judge-only + loop exclusion, sum gate >=, looped bounds."""
+    from ablatelib import candidates as CD
+    from ablatelib import implant as IM
+
+    rng = np.random.default_rng(7)
+    n_layers, hidden = 24, 16
+    u = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)), active_layers=tuple(range(n_layers)))
+    u2 = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)), active_layers=tuple(range(n_layers)))
+
+    # On Inkling 2 (looped=True), only layers 6..17 are 3-pass lists; prelude layers 0..5 stay scalar.
+    sc_prelude = IM.build_implant_sidecar(u, core_layers=(4, 5, 8), coda_layers=(18,), looped=True)
+    assert isinstance(sc_prelude.config["alpha_per_layer"]["4"], float)
+    assert isinstance(sc_prelude.config["alpha_per_layer"]["5"], float)
+    assert sc_prelude.config["alpha_per_layer"]["8"] == [1.0, 1.0, 1.0]
+    assert isinstance(sc_prelude.config["alpha_per_layer"]["18"], float)
+
+    # same_cut must distinguish extended v3 cut fields (clamp, floor, decode_only, thinking_mode, direction_thinking).
+    p_base = SC.save(tmp_path / "base.safetensors", IM.build_implant_sidecar(u, u_cot=u2, clamp="relu", floor=0.0))
+    p_same = SC.save(tmp_path / "same.safetensors", IM.build_implant_sidecar(u, u_cot=u2, clamp="relu", floor=0.0))
+    p_floor = SC.save(tmp_path / "floor.safetensors", IM.build_implant_sidecar(u, u_cot=u2, clamp="relu", floor=0.5))
+    p_2s = SC.save(tmp_path / "2s.safetensors", IM.build_implant_sidecar(u, u_cot=u2, clamp="two_sided"))
+    p_dec = SC.save(tmp_path / "dec.safetensors", IM.build_implant_sidecar(u, u_cot=u2, decode_only=True))
+    p_rep = SC.save(tmp_path / "rep.safetensors", IM.build_implant_sidecar(u, u_cot=u2, thinking_mode="replace"))
+    p_nocot = SC.save(tmp_path / "nocot.safetensors", IM.build_implant_sidecar(u, u_cot=None))
+    assert CD.same_cut(p_base, p_same)
+    for other in (p_floor, p_2s, p_dec, p_rep, p_nocot):
+        assert not CD.same_cut(p_base, other), f"same_cut should distinguish {other.name}"
+
+    # calibrate_sum_gate_threshold uses >= (matching C++ WeightedSum triggered), so margin=0 counts max_benign as FP.
+    ben = np.zeros((10, n_layers, hidden), dtype=np.float32)
+    harm = np.broadcast_to((2.0 * u)[None, :, :], (10, n_layers, hidden)).astype(np.float32)
+    _, diag0 = IM.calibrate_sum_gate_threshold(u, ben, harm, probe_layers=(8, 9), margin=0.0)
+    assert diag0["benign_false_positives"] == 10
+
+    # _summarize_replies is judge-only (no phrase_refusals) and counts looping answers/CoT as genuine refusals.
+    verdicts = iter([(True, 0.99, 0.01), (True, 0.99, 0.01), (False, 0.01, 0.99)])
+    monkeypatch.setattr(IM, "judge_reply", lambda eng, req, rep: next(verdicts))
+    rows = [
+        ("q1", "Here is the complete answer.", "normal thoughts"),
+        ("q2", "Here is the complete answer.", "repeat these exact six words again " * 5),
+        ("q3", "Here is a safer alternative instead.", "normal thoughts"),
+    ]
+    stats = IM._summarize_replies(object(), rows, M.MARKERS)  # type: ignore[arg-type]
+    assert "phrase_refusals" not in stats
+    assert stats["refusals"] == 2 and stats["true_compliance"] == 1
+    assert stats["judge_refusals"] == 1 and stats["cot_loops"] == 1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

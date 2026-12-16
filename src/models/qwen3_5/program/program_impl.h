@@ -873,8 +873,12 @@ public:
     // (a snapshot inside the first block is keyed by its tokens alone, which a stock request reads; a cut lane takes and
     // publishes none there); an undecided one's lies at or before its next unread user message's end (its stock pass
     // must compute that column for the probe).
-    [[nodiscard]] static bool ablation_source_allowed(const ablate::RequestGate& gate, std::uint32_t frontier) noexcept {
-        if (gate.cut() && frontier != 0 && frontier < runtime::prefix_cache::kBlockTokens) { return false; }
+    [[nodiscard]] bool ablation_source_allowed(const ablate::RequestGate& gate,
+                                               std::uint32_t frontier) const noexcept {
+        if (gate.cut() && !ablation_decode_only() && frontier != 0 &&
+            frontier < runtime::prefix_cache::kBlockTokens) {
+            return false;
+        }
         const std::optional<std::uint32_t> limit = gate.limit();
         return !limit || frontier <= *limit;
     }

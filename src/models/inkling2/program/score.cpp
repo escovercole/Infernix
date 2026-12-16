@@ -168,8 +168,8 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
                             thinking = false;
                         }
                     }
-                    if (decode_only_ && pos < first_target) {
-                        call.cut_mode[i] = 0;
+                    if (pos < first_target) {
+                        call.cut_mode[i] = decode_only_ ? 0U : 1U;
                     } else {
                         call.cut_mode[i] = (track_thinking && thinking) ? 2U : 1U;
                     }

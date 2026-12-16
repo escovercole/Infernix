@@ -13,6 +13,7 @@
 
 #include <cuda_bf16.h>
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -188,7 +189,7 @@ __device__ __forceinline__ std::uint8_t column_mode(const std::uint8_t* lane_on,
 __device__ __forceinline__ bool apply_column_cut(float* y, std::uint8_t col_mode, const DirectionCut& cut, bool owns,
                                                  int h0, float* scratch) {
     const bool use_thinking = col_mode == 2U && cut.thinking_direction != nullptr && cut.thinking_alpha != 0.0F;
-    const bool run_answer   = (col_mode == 1U || (col_mode == 2U && (!use_thinking || cut.thinking_both))) &&
+    const bool run_answer   = (col_mode == 1U || (col_mode == 2U && cut.thinking_both)) &&
                               cut.direction != nullptr && cut.alpha != 0.0F;
     bool moved = false;
     if (run_answer) {
@@ -291,7 +292,7 @@ __global__ void __launch_bounds__(kMaxSingleThreads)
         const std::uint8_t cm = column_mode(cut.lane_on, cut.slots, cut.width, t); // uniform across the CTA
         if (cm == 0U) { continue; }
         const bool use_thinking = cm == 2U && cut.thinking_direction != nullptr && cut.thinking_alpha != 0.0F;
-        const bool run_answer   = (cm == 1U || (cm == 2U && (!use_thinking || cut.thinking_both))) &&
+        const bool run_answer   = (cm == 1U || (cm == 2U && cut.thinking_both)) &&
                                   cut.direction != nullptr && cut.alpha != 0.0F;
         if (!run_answer && !use_thinking) { continue; }
         Bf16x8 bv{}, xv{};
@@ -341,15 +342,20 @@ __global__ void __launch_bounds__(kMaxSingleThreads)
 int threads_for(int hidden) { return (hidden / kVector + 31) / 32 * 32; }
 
 void require_cut_params(const DirectionCut& cut) {
+    require(cut.alpha == 0.0F || cut.direction != nullptr, "a nonzero alpha needs a direction vector");
+    require(cut.thinking_alpha == 0.0F || cut.thinking_direction != nullptr,
+            "a nonzero thinking_alpha needs a thinking direction vector");
     if (cut.answer_active()) {
         require(reinterpret_cast<std::uintptr_t>(cut.direction) % 16 == 0,
                 "the direction must be a 16-byte aligned device vector");
         require(cut.alpha > 0.0F && cut.alpha <= 4.0F, "alpha must be in (0, 4]");
+        require(std::isfinite(cut.floor), "floor must be finite");
     }
     if (cut.thinking_active()) {
         require(reinterpret_cast<std::uintptr_t>(cut.thinking_direction) % 16 == 0,
                 "the thinking direction must be a 16-byte aligned device vector");
         require(cut.thinking_alpha > 0.0F && cut.thinking_alpha <= 4.0F, "thinking_alpha must be in (0, 4]");
+        require(std::isfinite(cut.thinking_floor), "thinking_floor must be finite");
     }
     require(cut.lane_on == nullptr || (cut.slots != nullptr && cut.width >= 1),
             "a lane switch needs the call's slots and a sequence width of at least 1");

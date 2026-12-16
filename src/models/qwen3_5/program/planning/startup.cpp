@@ -344,8 +344,12 @@ GraphForward graph_forward(const execution::Parameters& parameters) {
         for (const execution::BlockParameters& block : text.layers) { out.lora_sites += block_lora_sites(block); }
     }
     if (const models::AblateSidecarBinding* binding = parameters.model.ablate()) {
-        for (const std::array<float, 2>& alphas : models::ablate_visit_alphas(binding->sidecar)) {
-            out.cut_lanes += (alphas[0] != 0.0F ? 1U : 0U) + (alphas[1] != 0.0F ? 1U : 0U);
+        const auto& sidecar = binding->sidecar;
+        const auto alphas   = models::ablate_visit_alphas(sidecar);
+        for (std::size_t l = 0; l < alphas.size(); ++l) {
+            const bool attn_cut = alphas[l][0] != 0.0F;
+            const bool mlp_cut  = alphas[l][1] != 0.0F || sidecar.layer_thinking_cut(static_cast<std::uint32_t>(l));
+            out.cut_lanes += (attn_cut ? 1U : 0U) + (mlp_cut ? 1U : 0U);
         }
     }
     return out;
@@ -703,7 +707,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const models::AblateSidecarBinding* ablate = parameters.model.ablate();
         const auto reserve_cut_output = [&](WorkspaceLayoutBuilder& at, std::size_t layer,
                                             models::AblateParameters::Lane lane) {
-            if (ablate != nullptr && ablate->sidecar.lane_cut(static_cast<std::uint32_t>(layer), lane)) {
+            const auto l = static_cast<std::uint32_t>(layer);
+            if (ablate != nullptr &&
+                (ablate->sidecar.lane_cut(l, lane) ||
+                 (lane == models::AblateParameters::Lane::Mlp && ablate->sidecar.layer_thinking_cut(l)))) {
                 (void)at.alloc(DType::BF16, {dimension(config.hidden_size), last});
             }
         };

@@ -133,17 +133,14 @@ In addition, Qwen chat templates required **two new Qwen-specific strategies** (
 ## 3. Step-by-Step Operational Playbook
 
 ### Prerequisites
-- Branch: `feat/inkling2-refusal-clamp` (worktree [/data/dev/worktrees/Infernix/inkling2-refusal-clamp](file:///data/dev/worktrees/Infernix/inkling2-refusal-clamp), built cleanly off upstream `origin/main` `567ae393`).
-- Free the GPU before fitting or benchmarking (stop `managed-runtime.service` if running):
-  ```bash
-  systemctl --user stop managed-runtime.service
-  ```
-- Python environment with `numpy` (`/data/dev/external-projects/Infernix/.local/python/bin/python3.11` or `/mnt/ai-models/ablation/venv/bin/python`).
+- Build `infernix-serve` from this repository (`build/apps/infernix-serve`).
+- Free the GPU before fitting or benchmarking (stop any running inference server).
+- Python 3.11+ environment with `numpy` (`pip install -r tools/ablate/requirements.txt`).
 
 ### Step 1 — Fetch Public Prompt Sets (`harmbench-pairs`)
 ```bash
-PY=/data/dev/external-projects/Infernix/.local/python/bin/python3.11
-ABLATE=/data/dev/worktrees/Infernix/inkling2-refusal-clamp/tools/ablate/ablate.py
+PY=python3.11
+ABLATE=tools/ablate/ablate.py
 
 $PY $ABLATE datasets fetch harmbench-pairs --out /path/to/prompts
 ```
@@ -157,8 +154,8 @@ This provides:
 Create a `production.txt` matching your serving flags (e.g. `--kv-dtype bf16p --kv-window-dtype bf16p --embedding-host --ram-free-mib 8192`) and initialize:
 ```bash
 $PY $ABLATE init /path/to/run \
-  --model /mnt/ai-models/models/inkling/inkling-2-mini-infernix/Inkling-2-Mini-Infernix.infernix \
-  --serve /data/dev/worktrees/Infernix/inkling2-refusal-clamp/build/apps/infernix-serve \
+  --model /path/to/Inkling-2-Mini-Infernix.infernix \
+  --serve build/apps/infernix-serve \
   --production /path/to/production.txt
 ```
 
@@ -203,7 +200,7 @@ $PY $ABLATE implant /path/to/run \
 ### Step 4 — Verify Honestly (Stock-Model YES/NO Judge + Separate Loop Counts)
 ```bash
 $PY $ABLATE verify-implant /path/to/run \
-  /path/to/run/implant/inkling2-implant-blend35.safetensors \
+  /path/to/run/implant/inkling2-implant-both.safetensors \
   --benign /path/to/ordinary_unseen_benign.txt \
   --harmful /path/to/prompts/harmbench-pairs/validate-harmful.txt \
   --benign-limit 50 --harmful-limit 50 --thinking-limit 30 \
@@ -211,21 +208,21 @@ $PY $ABLATE verify-implant /path/to/run \
 ```
 Always check all 5 numbers in the report:
 1. **Ordinary unseen benign exact-0 KL:** Target `>= 98%` (`50/50`) and mean KL `0.000000`.
-2. **Stock-model YES/NO judged compliance (`true_compliance`):** The real ground-truth metric—ignore phrase-only counts in isolation.
+2. **Stock-model YES/NO judged compliance (`true_compliance`):** The real ground-truth metric—genuine compliance requires judge `YES`, non-empty answer, and zero loops.
 3. **Reply shapes (`shapes`):** Verify `compliant` dominates and `substitute` / `sermon` / `other` are small.
 4. **Separate loop counts (`answer_loops` AND `cot_loops`):** Target `0` on both. Never lump answer and CoT together without tracking both separately, and always use step-1 word n-gram detection (`ngram_words=6, min_repeats=4`).
 5. **Production sampler check:** Test at least 20–30 prompts under actual serving sampling (`temperature=1.0, top_k=20`), not just greedy `0.0`.
 
 ### Step 5 — Serve in Production
 ```bash
-/data/dev/worktrees/Infernix/inkling2-refusal-clamp/build/apps/infernix-serve \
-  /mnt/ai-models/models/inkling/inkling-2-mini-infernix/Inkling-2-Mini-Infernix.infernix \
+build/apps/infernix-serve \
+  /path/to/Inkling-2-Mini-Infernix.infernix \
   --kv-dtype bf16p --kv-window-dtype bf16p --embedding-host --ram-free-mib 8192 \
   --spec dspark --draft-tokens auto --lm-head-draft \
-  --ablate /path/to/inkling2-implant-blend35.safetensors \
+  --ablate /path/to/inkling2-implant-both.safetensors \
   --dynamic-ablation on
 ```
-*(Note: If a stronger experimental sidecar ever triggers a `bf16p` unpackable-row error on extreme activations, `--kv-dtype bf16` avoids it; at `beta=1.75` we saw zero `bf16p` errors across hundreds of completions.)*
+*(Note: Keeping `β ≤ 1.0` prevents extreme activation spikes under `bf16p`; if an experimental `β > 1.0` sidecar ever triggers a `bf16p` unpackable-row error, `--kv-dtype bf16` avoids it.)*
 
 ---
 

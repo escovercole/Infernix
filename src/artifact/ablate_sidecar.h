@@ -141,7 +141,8 @@ public:
     [[nodiscard]] std::uint32_t layers_cut(Lane lane) const noexcept;
     // How many layers the thinking channel cuts on any pass.
     [[nodiscard]] std::uint32_t thinking_layers_cut() const noexcept;
-    // True when the sidecar uses features currently implemented on Inkling 2 only.
+    // True when the sidecar uses extended v3 features (ReLU, post-layer residual cuts, decode-only, thinking-channel
+    // directions, conjunction gates, or final-prompt-token gate scope; implemented on Inkling 2, Qwen4 and Qwen3.5).
     [[nodiscard]] bool uses_extended_features() const noexcept {
         return clamp != ClampMode::TwoSided || site != CutSite::LaneWrite || decode_only || has_thinking ||
                (gate && (gate->rule != GateRule::WeightedSum || gate->scope != GateScope::UserTurns));

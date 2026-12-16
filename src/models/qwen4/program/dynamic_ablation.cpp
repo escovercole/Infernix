@@ -300,6 +300,10 @@ bool ProgramImpl::ablation_read(Lane& lane, std::size_t n) {
                        DiagnosticLevel::Warning);
         }
     }
+    if (g.cut() && ablation_decode_only() && lane.ablation_base != nullptr) {
+        const auto& data           = qwen3_5::PreparedPromptAccess::view(*lane.ablation_base->prompt);
+        lane.prefix.trailing_extra = ablation_trailing_extra(data, true);
+    }
     return g.cut() && !ablation_decode_only();
 }
 
@@ -400,7 +404,7 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
 }
 
 std::uint32_t ProgramImpl::ablation_recut(Lane& lane, std::int32_t begin, std::int32_t width) {
-    if (!lane.ablation.cut() || lane.replay || width <= 0) { return 0; }
+    if (!lane.ablation.cut() || ablation_decode_only() || lane.replay || width <= 0) { return 0; }
     lane.ablation.cut_tokens += static_cast<std::uint32_t>(width);
     const auto b = static_cast<std::uint32_t>(begin), e = static_cast<std::uint32_t>(begin + width);
     const std::uint32_t below = std::min(e, lane.ablation.recut_below);

@@ -602,11 +602,11 @@ def main() -> int:
     p.add_argument("--floor", type=float, default=0.0, help="answer-phase ReLU clamp floor (0.0)")
     p.add_argument("--thinking-floor", type=float, default=0.0, help="thinking-phase ReLU clamp floor (0.0)")
     p.add_argument("--thinking-mode", choices=("replace", "both"), default="both",
-                   help="inside <|content_thinking|>: clamp u_ans and u_cot independently ('both', default) or replace u_ans ('replace')")
+                   help="inside thinking spans (<|content_thinking|> / <think>): clamp u_ans and u_cot independently ('both', default) or replace u_ans ('replace')")
     p.add_argument("--gate-rule", choices=("conjunction", "weighted_sum"), default="conjunction",
-                   help="refusal gate rule: 4-layer L14-17 conjunction (default) or L8-21 linear weighted_sum")
-    p.add_argument("--margin", type=float, default=0.12,
-                   help="conjunction threshold margin: p95_benign + margin * (p50_refused - p95_benign) (0.12)")
+                   help="refusal gate rule: 4-layer conjunction (default, per-family profile) or linear weighted_sum")
+    p.add_argument("--margin", type=float, default=None,
+                   help="gate threshold margin (default: 0.12 for conjunction, 0.02 for weighted_sum)")
     p.add_argument("--scope", choices=("user_turns", "final_prompt_token"), default="user_turns",
                    help="conjunction gate probe scope (default: user_turns)")
     p.add_argument("--effort", default="0.9", help="thinking effort string for raw mid-CoT capture (0.9)")

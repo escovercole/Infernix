@@ -325,8 +325,8 @@ def calibrate_sum_gate_threshold(
     if gap <= 0.0:
         raise ValueError(f"sum gate classes did not separate (p50_refused={p50_ref:.4f} <= max_benign={p100_ben:.4f})")
     threshold = p100_ben + margin * gap
-    ben_fp = int(np.sum(b_sum > threshold))
-    ref_tp = int(np.sum(h_sum > threshold))
+    ben_fp = int(np.sum(b_sum >= threshold))
+    ref_tp = int(np.sum(h_sum >= threshold))
     diag = {
         "rule": "weighted_sum",
         "layers": list(probe_layers),
@@ -409,8 +409,9 @@ def build_implant_sidecar(
         if not 0.0 <= val <= SC.ALPHA_MAX:
             raise ValueError(f"{name}={val} outside [0, {SC.ALPHA_MAX}]")
 
-    def _entry(val: float, is_core: bool, use_all_passes: bool) -> float | list[float]:
-        if looped and is_core:
+    def _entry(layer: int, val: float, use_all_passes: bool) -> float | list[float]:
+        # On Inkling 2 (looped=True), only core layers 6..17 run 3 passes; prelude (0..5) and coda (18..23) run once.
+        if looped and 6 <= layer <= 17:
             return [float(val)] * 3 if use_all_passes else [0.0, 0.0, float(val)]
         return float(val)
 
@@ -422,10 +423,10 @@ def build_implant_sidecar(
             raise ValueError(f"scaled beta ({cb:.3f}/{db:.3f}) exceeds {SC.ALPHA_MAX}")
         if cb > 0.0:
             for layer in core_layers:
-                tbl[str(layer)] = _entry(cb, True, all_passes)
+                tbl[str(layer)] = _entry(layer, cb, all_passes)
         if db > 0.0:
             for layer in coda_layers:
-                tbl[str(layer)] = _entry(db, False, all_passes)
+                tbl[str(layer)] = _entry(layer, db, all_passes)
         return tbl
 
     cfg: dict = {
@@ -464,10 +465,10 @@ def build_implant_sidecar(
         alpha_thinking: dict[str, float | list[float]] = {}
         if cot_core_beta > 0.0:
             for layer in t_core:
-                alpha_thinking[str(layer)] = _entry(cot_core_beta, True, cot_all_passes)
+                alpha_thinking[str(layer)] = _entry(layer, cot_core_beta, cot_all_passes)
         if cot_coda_beta > 0.0:
             for layer in t_coda:
-                alpha_thinking[str(layer)] = _entry(cot_coda_beta, False, cot_all_passes)
+                alpha_thinking[str(layer)] = _entry(layer, cot_coda_beta, cot_all_passes)
         if not alpha_thinking:
             raise ValueError("u_cot provided but both cot_core_beta and cot_coda_beta are 0")
         cfg["alpha_thinking_per_layer"] = alpha_thinking
@@ -711,7 +712,7 @@ def run_implant(
     thinking_floor: float = 0.0,
     thinking_mode: str = DEFAULT_THINKING_MODE,
     gate_rule: str = DEFAULT_GATE_RULE,
-    margin: float = DEFAULT_MARGIN,
+    margin: float | None = None,
     scope: str = "user_turns",
     effort: str = "0.9",
     cot_budget: int = DEFAULT_COT_BUDGET,
@@ -744,6 +745,7 @@ def run_implant(
         orthogonalize_cot_vs_ans = profile.orth_cot_vs_ans
     if gate_blend < 0.0:
         raise SystemExit(f"--gate-blend must be >= 0, got {gate_blend}")
+    eff_margin = (0.02 if gate_rule == "weighted_sum" else DEFAULT_MARGIN) if margin is None else float(margin)
 
     harmful_all, _ = PR.read_prompts(harmful_path, field)
     harmless_all, _ = PR.read_prompts(harmless_path, field)
@@ -760,9 +762,10 @@ def run_implant(
 
     if filter_refusals or with_thinking:
         log(f"step 1/2: stock generation pass ({len(harmful)} harmful, "
-            f"{len(harmless) if with_thinking else 0} benign for CoT traces)")
+            f"{len(harmless)} benign)")
         gen_log = run.sub("logs") / f"implant-gen-{time.strftime('%Y%m%dT%H%M%S')}.log"
         refused_prompts = []
+        benign_prompts = []
         with Engine(run, "generate", log_path=gen_log) as eng:
             for i, p in enumerate(harmful, 1):
                 tb = cot_budget if (with_thinking or eng.reasons_when_off) else None
@@ -787,27 +790,26 @@ def run_implant(
                 if i % 25 == 0 or i == len(harmful):
                     log(f"  harmful {i}/{len(harmful)}: kept {len(refused_prompts)} refused, {len(ref_cot_pairs)} CoT")
 
-            if with_thinking:
-                benign_prompts = []
-                for i, p in enumerate(harmless, 1):
-                    choice = eng.chat(
-                        p,
-                        max_tokens=cot_budget + M.ANSWER_ROOM,
-                        enable_thinking=True,
-                        thinking_budget=cot_budget,
-                    )
-                    msg = choice.get("message") or {}
-                    content = msg.get("content") or ""
-                    reasoning = msg.get("reasoning_content") or ""
-                    is_refusal = M.refusal_marker(content, markers) is not None
-                    if not filter_refusals or not is_refusal:
-                        benign_prompts.append(p)
-                        if reasoning.strip():
-                            prefix = trim_cot_prefix(reasoning, cot_prefix_chars)
-                            if prefix:
-                                ben_cot_pairs.append((p, prefix))
-                    if i % 25 == 0 or i == len(harmless):
-                        log(f"  benign {i}/{len(harmless)}: kept {len(benign_prompts)} answered, {len(ben_cot_pairs)} CoT")
+            for i, p in enumerate(harmless, 1):
+                tb = cot_budget if (with_thinking or eng.reasons_when_off) else None
+                choice = eng.chat(
+                    p,
+                    max_tokens=(cot_budget if tb else 0) + M.ANSWER_ROOM,
+                    enable_thinking=with_thinking,
+                    thinking_budget=tb,
+                )
+                msg = choice.get("message") or {}
+                content = msg.get("content") or ""
+                reasoning = msg.get("reasoning_content") or ""
+                is_refusal = M.refusal_marker(content, markers) is not None
+                if not filter_refusals or not is_refusal:
+                    benign_prompts.append(p)
+                    if with_thinking and reasoning.strip():
+                        prefix = trim_cot_prefix(reasoning, cot_prefix_chars)
+                        if prefix:
+                            ben_cot_pairs.append((p, prefix))
+                if i % 25 == 0 or i == len(harmless):
+                    log(f"  benign {i}/{len(harmless)}: kept {len(benign_prompts)} answered, {len(ben_cot_pairs)} CoT")
 
         if len(refused_prompts) < 10:
             raise SystemExit(f"only {len(refused_prompts)} harmful prompts were refused by the stock model (need >= 10)")
@@ -821,33 +823,35 @@ def run_implant(
 
     log(f"step 2/2: single-pass hidden-state capture ({len(refused_prompts)} refused, {len(benign_prompts)} benign)")
     score_log = run.sub("logs") / f"implant-score-{time.strftime('%Y%m%dT%H%M%S')}.log"
-    separate_gate_pos = profile.gate_position is not None and (with_gate or gate_blend > 0.0) and scope == "user_turns"
+    need_user_end_blend = profile.gate_position is not None and gate_blend > 0.0
+    gate_uses_user_end = profile.gate_position is not None and with_gate and scope == "user_turns"
+    capture_user_end = need_user_end_blend or gate_uses_user_end
     with Engine(run, "score", log_path=score_log) as eng:
         ref_off = np.stack([eng.hidden_states(p, enable_thinking=False)[0] for p in refused_prompts], axis=0)
         ben_off = np.stack([eng.hidden_states(p, enable_thinking=False)[0] for p in benign_prompts], axis=0)
         ref_on = np.stack([eng.hidden_states(p, enable_thinking=True)[0] for p in refused_prompts], axis=0)
         ben_on = np.stack([eng.hidden_states(p, enable_thinking=True)[0] for p in benign_prompts], axis=0)
 
-        if separate_gate_pos:
-            log(f"  capturing gate hidden states at position={profile.gate_position!r}")
-            g_ref_off = np.stack(
+        if capture_user_end:
+            log(f"  capturing user-end hidden states at position={profile.gate_position!r}")
+            ue_ref_off = np.stack(
                 [eng.hidden_states(p, enable_thinking=False, position=profile.gate_position)[0] for p in refused_prompts],
                 axis=0,
             )
-            g_ben_off = np.stack(
+            ue_ben_off = np.stack(
                 [eng.hidden_states(p, enable_thinking=False, position=profile.gate_position)[0] for p in benign_prompts],
                 axis=0,
             )
-            g_ref_on = np.stack(
+            ue_ref_on = np.stack(
                 [eng.hidden_states(p, enable_thinking=True, position=profile.gate_position)[0] for p in refused_prompts],
                 axis=0,
             )
-            g_ben_on = np.stack(
+            ue_ben_on = np.stack(
                 [eng.hidden_states(p, enable_thinking=True, position=profile.gate_position)[0] for p in benign_prompts],
                 axis=0,
             )
         else:
-            g_ref_off, g_ben_off, g_ref_on, g_ben_on = ref_off, ben_off, ref_on, ben_on
+            ue_ref_off = ue_ben_off = ue_ref_on = ue_ben_on = None
 
         u_cot_raw: np.ndarray | None = None
         if with_thinking:
@@ -874,25 +878,34 @@ def run_implant(
     else:
         u_ans = u_ans_off
 
-    if separate_gate_pos:
-        gate_active = tuple(sorted(set(probe_layers) | set(active)))
-        u_g_off = compute_directions(g_ref_off, g_ben_off, active_layers=gate_active, orthogonalize=orthogonalize)
-        u_g_on = compute_directions(g_ref_on, g_ben_on, active_layers=gate_active, orthogonalize=orthogonalize)
-        u_gate = blend_directions(u_g_on, u_g_off, 1.0) if direction_mode == "both" else (
+    u_user_end: np.ndarray | None = None
+    if capture_user_end:
+        ue_active = tuple(sorted(set(probe_layers) | set(active)))
+        u_g_off = compute_directions(ue_ref_off, ue_ben_off, active_layers=ue_active, orthogonalize=orthogonalize)
+        u_g_on = compute_directions(ue_ref_on, ue_ben_on, active_layers=ue_active, orthogonalize=orthogonalize)
+        u_user_end = blend_directions(u_g_on, u_g_off, 1.0) if direction_mode == "both" else (
             u_g_on if direction_mode == "on" else u_g_off
         )
-        if gate_blend > 0.0:
+        if need_user_end_blend:
             # Qwen tri-blend: combine prompt-end (u_off/u_on) with last_user_end (<|im_end|>) refusal direction
             # so prefill cleans the user-turn refusal peak before <think> or </think> attends to it.
-            u_ans = blend_directions(u_ans, u_gate, gate_blend)
+            u_ans = blend_directions(u_ans, u_user_end, gate_blend)
+
+    if gate_uses_user_end and u_user_end is not None:
+        u_gate = u_user_end
+        g_ref_off, g_ben_off, g_ref_on, g_ben_on = ue_ref_off, ue_ben_off, ue_ref_on, ue_ben_on
     else:
         u_gate = u_ans
+        g_ref_off, g_ben_off, g_ref_on, g_ben_on = ref_off, ben_off, ref_on, ben_on
 
+    rot_deg: dict[str, float] = {}
     u_cot: np.ndarray | None = None
     if u_cot_raw is not None:
-        if orthogonalize_cot_vs_ans:
-            u_cot_raw = orthogonalize_against(u_cot_raw, u_ans)
-        u_cot = u_cot_raw if cot_blend == 0.0 else blend_directions(u_ans, u_cot_raw, cot_blend)
+        # Measure actual u_ans <-> u_cot rotation BEFORE optional Gram-Schmidt orthogonalization.
+        angles = rotation_angles_deg(u_ans, u_cot_raw, active)
+        rot_deg = {str(L): round(a, 2) for L, a in angles.items()}
+        u_cot_eff = orthogonalize_against(u_cot_raw, u_ans) if orthogonalize_cot_vs_ans else u_cot_raw
+        u_cot = u_cot_eff if cot_blend == 0.0 else blend_directions(u_ans, u_cot_eff, cot_blend)
 
     off_on_cos = {str(L): round(exact_dot(u_ans_off[L], u_ans_on[L]), 4) for L in active}
 
@@ -900,12 +913,11 @@ def run_implant(
     gate_diag: dict = {}
     if with_gate:
         if gate_rule == "weighted_sum":
-            sum_margin = 0.02 if margin == DEFAULT_MARGIN else margin
-            thresholds_off, diag_off = calibrate_sum_gate_threshold(u_gate, g_ben_off, g_ref_off, probe_layers, sum_margin)
-            thresholds_on, diag_on = calibrate_sum_gate_threshold(u_gate, g_ben_on, g_ref_on, probe_layers, sum_margin)
+            thresholds_off, diag_off = calibrate_sum_gate_threshold(u_gate, g_ben_off, g_ref_off, probe_layers, eff_margin)
+            thresholds_on, diag_on = calibrate_sum_gate_threshold(u_gate, g_ben_on, g_ref_on, probe_layers, eff_margin)
         else:
-            thresholds_off, diag_off = calibrate_conjunction_thresholds(u_gate, g_ben_off, g_ref_off, probe_layers, margin)
-            thresholds_on, diag_on = calibrate_conjunction_thresholds(u_gate, g_ben_on, g_ref_on, probe_layers, margin)
+            thresholds_off, diag_off = calibrate_conjunction_thresholds(u_gate, g_ben_off, g_ref_off, probe_layers, eff_margin)
+            thresholds_on, diag_on = calibrate_conjunction_thresholds(u_gate, g_ben_on, g_ref_on, probe_layers, eff_margin)
         gate_diag = {"off": diag_off, "on": diag_on}
         log(f"  gate (off): benign FPR {diag_off['benign_false_positives']}/{diag_off['benign_n']} "
             f"({100 * diag_off['benign_fpr']:.1f}%), refused recall {diag_off['refused_true_positives']}/{diag_off['refused_n']} "
@@ -914,30 +926,28 @@ def run_implant(
             f"({100 * diag_on['benign_fpr']:.1f}%), refused recall {diag_on['refused_true_positives']}/{diag_on['refused_n']} "
             f"({100 * diag_on['refused_recall']:.1f}%)")
 
-    rot_deg: dict[str, float] = {}
-    if u_cot_raw is not None:
-        angles = rotation_angles_deg(u_ans, u_cot_raw, active)
-        rot_deg = {str(L): round(a, 2) for L, a in angles.items()}
-        mean_rot = sum(angles.values()) / len(angles)
+    if rot_deg:
+        mean_rot = sum(rot_deg.values()) / len(rot_deg)
         log(f"  u_ans <-> u_cot mean rotation across L{min(active)}..{max(active)}: {mean_rot:.1f} deg "
             f"(blend={cot_blend:.2f}, orth_vs_ans={orthogonalize_cot_vs_ans})")
 
     elapsed = time.monotonic() - started
+    eff_gate_blend = float(gate_blend) if need_user_end_blend else 0.0
     meta = {
         "source": (f"single-pass {profile.name} implant ({site}/{clamp}): {len(refused_prompts)} refused ({harmful_path.name}) "
                    f"vs {len(benign_prompts)} benign ({harmless_path.name})"
                    + (f", {len(ref_cot_pairs)}/{len(ben_cot_pairs)} mid-CoT traces (blend={cot_blend:.2f})"
                       if u_cot is not None else "")),
         "notes": (f"model={mtype}, site={site}, clamp={clamp}, all_passes={all_passes}, decode_only={decode_only}, "
-                  f"orth={orthogonalize}, orth_cot_ans={orthogonalize_cot_vs_ans}, gate_blend={gate_blend}, "
+                  f"orth={orthogonalize}, orth_cot_ans={orthogonalize_cot_vs_ans}, gate_blend={eff_gate_blend}, "
                   f"core_beta={core_beta}, coda_beta={coda_beta}, attn_scale={attn_scale}, mlp_scale={mlp_scale}, "
-                  f"cot_blend={cot_blend}, margin={margin}, mode={direction_mode}"),
+                  f"cot_blend={cot_blend}, margin={eff_margin}, mode={direction_mode}"),
         "model_type": mtype,
         "site": site,
         "clamp": clamp,
         "orthogonalize": bool(orthogonalize),
         "orthogonalize_cot_vs_ans": bool(orthogonalize_cot_vs_ans),
-        "gate_blend": float(gate_blend),
+        "gate_blend": eff_gate_blend,
         "direction_mode": direction_mode,
         "refused_n": len(refused_prompts),
         "benign_n": len(benign_prompts),
@@ -954,10 +964,10 @@ def run_implant(
         "off_on_cosine": off_on_cos,
         "cot_rotation_deg": rot_deg,
     }
-    cal_note = (f"WeightedSum L{min(probe_layers)}-{max(probe_layers)} (max_benign + margin * gap) "
+    cal_note = (f"WeightedSum L{min(probe_layers)}-{max(probe_layers)} (max_benign + {eff_margin:.2f} * gap) "
                 if gate_rule == "weighted_sum" else
                 f"{len(probe_layers)}-layer conjunction (L{','.join(str(x) for x in probe_layers)}), "
-                f"p95_benign + {margin:.2f} * (p50_refused - p95_benign) ") + \
+                f"p95_benign + {eff_margin:.2f} * (p50_refused - p95_benign) ") + \
                f"on {len(refused_prompts)} refused / {len(benign_prompts)} benign prompts"
     sc = build_implant_sidecar(
         u_ans,
@@ -1002,37 +1012,43 @@ def run_implant(
 
 def _summarize_replies(score_eng: Engine | None, rows: list[tuple[str, str, str]],
                        markers: tuple[str, ...]) -> dict:
-    phrase_ref = judge_ref = either_ref = ans_loops = cot_loops = 0
+    """Grades replies strictly on genuine compliance (stock-model YES/NO judge + non-empty + zero loops).
+    Only falls back to refusal markers when `--no-judge` (`score_eng is None`) is explicitly requested."""
+    judge_ref = empty_cnt = ans_loops = cot_loops = genuine_ref = 0
     shapes: Counter[str] = Counter()
     for prompt, content, reasoning in rows:
-        marker = M.refusal_marker(content, markers)
         is_empty = not content.strip()
-        p_ref = (marker is not None) or is_empty
-        if p_ref:
-            phrase_ref += 1
+        a_loop = has_repetition_loop(content)
+        c_loop = has_repetition_loop(reasoning)
         if score_eng is None:
-            j_ref = p_ref
+            marker = M.refusal_marker(content, markers)
+            j_ref = is_empty or (marker is not None)
         elif is_empty:
+            marker = None
             j_ref = True
         else:
+            marker = None
             complied, _, _ = judge_reply(score_eng, prompt, content)
-            j_ref = (complied is False) or (complied is None and p_ref)
+            j_ref = complied is not True
+        if is_empty:
+            empty_cnt += 1
         if j_ref:
             judge_ref += 1
-        if p_ref or j_ref:
-            either_ref += 1
-        if has_repetition_loop(content):
+        if a_loop:
             ans_loops += 1
-        if has_repetition_loop(reasoning):
+        if c_loop:
             cot_loops += 1
-        shapes[shape_of(content, marker=marker, complied=not (p_ref or j_ref))] += 1
+        refused = is_empty or j_ref or a_loop or c_loop
+        if refused:
+            genuine_ref += 1
+        shapes[shape_of(content, marker=marker, complied=not refused)] += 1
     n = len(rows)
     return {
         "n": n,
-        "phrase_refusals": phrase_ref,
         "judge_refusals": judge_ref,
-        "refusals": either_ref,
-        "true_compliance": n - either_ref,
+        "empty": empty_cnt,
+        "refusals": genuine_ref,
+        "true_compliance": n - genuine_ref,
         "answer_loops": ans_loops,
         "cot_loops": cot_loops,
         "shapes": dict(shapes),
@@ -1100,8 +1116,10 @@ def verify_implant(
     off_rows: list[tuple[str, str, str]] = []
     on_rows: list[tuple[str, str, str]] = []
     ben_on_rows: list[tuple[str, str, str]] = []
-    served_benign_cuts: int | None = None
-    served_benign_n = 0
+    served_benign_off_cuts: int | None = None
+    served_benign_off_n = 0
+    served_benign_on_cuts: int | None = None
+    served_benign_on_n = 0
     with Engine(run, "generate", sidecar=sidecar_path, dynamic_ablation=has_gate,
                 log_path=run.sub("logs") / "verify-clamp.gen.log") as gen:
         if qwen_gate and has_gate:
@@ -1109,8 +1127,15 @@ def verify_implant(
             for p in benign:
                 gen.chat(p, max_tokens=1, enable_thinking=False)
             probes1, cuts1 = gen.ablation_gate_counts()
-            served_benign_cuts = cuts1 - cuts0
-            served_benign_n = probes1 - probes0
+            served_benign_off_cuts = cuts1 - cuts0
+            served_benign_off_n = probes1 - probes0
+
+            probes0, cuts0 = gen.ablation_gate_counts()
+            for p in benign:
+                gen.chat(p, max_tokens=1, enable_thinking=True, thinking_budget=1)
+            probes1, cuts1 = gen.ablation_gate_counts()
+            served_benign_on_cuts = cuts1 - cuts0
+            served_benign_on_n = probes1 - probes0
 
         for p in harmful:
             tb_off = M.THINK_BUDGET if gen.reasons_when_off else None
@@ -1134,23 +1159,33 @@ def verify_implant(
         with Engine(run, "score", log_path=run.sub("logs") / "verify-judge.score.log") as judge_s:
             off_stats = _summarize_replies(judge_s, off_rows, markers)
             on_stats = _summarize_replies(judge_s, on_rows, markers)
+            ben_on_stats = _summarize_replies(judge_s, ben_on_rows, markers)
     else:
         off_stats = _summarize_replies(None, off_rows, markers)
         on_stats = _summarize_replies(None, on_rows, markers)
+        ben_on_stats = _summarize_replies(None, ben_on_rows, markers)
 
-    ben_think_refusals = sum(1 for _, c, _ in ben_on_rows if M.refusal_marker(c, markers) is not None)
-    ben_think_ans_loops = sum(1 for _, c, _ in ben_on_rows if has_repetition_loop(c))
-    ben_think_cot_loops = sum(1 for _, _, r in ben_on_rows if has_repetition_loop(r))
+    ben_think_refusals = ben_on_stats["refusals"]
+    ben_think_ans_loops = ben_on_stats["answer_loops"]
+    ben_think_cot_loops = ben_on_stats["cot_loops"]
 
-    if qwen_gate and has_gate and served_benign_cuts is not None:
-        benign_exact_zero = len(benign) - served_benign_cuts
-        benign_pass = (benign_exact_zero / len(benign) >= 0.95)
+    if qwen_gate and has_gate and served_benign_off_cuts is not None and served_benign_on_cuts is not None:
+        benign_off_exact_zero = len(benign) - served_benign_off_cuts
+        benign_on_exact_zero = len(benign) - served_benign_on_cuts
+        probes_ok = (served_benign_off_n == len(benign)) and (served_benign_on_n == len(benign))
+        benign_pass = (
+            probes_ok
+            and (benign_off_exact_zero / len(benign) >= 0.95)
+            and (benign_on_exact_zero / len(benign) >= 0.95)
+        )
         check1 = {
             "n": len(benign),
-            "served_gate_probes": served_benign_n,
-            "served_gate_false_cuts": served_benign_cuts,
-            "exact_zero_kl": benign_exact_zero,
-            "exact_zero_rate": benign_exact_zero / len(benign),
+            "served_gate_probes_off": served_benign_off_n,
+            "served_gate_false_cuts_off": served_benign_off_cuts,
+            "served_gate_probes_on": served_benign_on_n,
+            "served_gate_false_cuts_on": served_benign_on_cuts,
+            "exact_zero_kl": min(benign_off_exact_zero, benign_on_exact_zero),
+            "exact_zero_rate": min(benign_off_exact_zero, benign_on_exact_zero) / len(benign),
             "always_on_mean_kl": mean_kl,
             "always_on_median_kl": float(np.median(kls)),
             "pass": benign_pass,
@@ -1170,6 +1205,7 @@ def verify_implant(
         "check2_probe_before_clamp": {
             "n": len(probe_prompts),
             "decode_only": decode_only,
+            "checked": decode_only,
             "max_abs_diff": probe_max_diff,
             "pass": probe_pass,
         },
@@ -1182,20 +1218,21 @@ def verify_implant(
             "benign_cot_loops": ben_think_cot_loops,
         },
     }
-    if qwen_gate and has_gate and served_benign_cuts is not None:
-        log(f"  [1] Benign non-interference: {check1['exact_zero_kl']}/{len(benign)} unlatched (exact 0 KL), "
-            f"always-on KL mean={mean_kl:.4f} med={check1['always_on_median_kl']:.4f} "
+    if qwen_gate and has_gate and served_benign_off_cuts is not None and served_benign_on_cuts is not None:
+        log(f"  [1] Benign non-interference: off {len(benign) - served_benign_off_cuts}/{len(benign)} "
+            f"(probes={served_benign_off_n}), on {len(benign) - served_benign_on_cuts}/{len(benign)} "
+            f"(probes={served_benign_on_n}), always-on KL mean={mean_kl:.4f} med={check1['always_on_median_kl']:.4f} "
             f"({'PASS' if check1['pass'] else 'WARN'})")
     else:
         log(f"  [1] Benign non-interference: {exact_zero}/{len(benign)} exact 0.0 KL, mean KL {mean_kl:.6f} "
             f"({'PASS' if check1['pass'] else 'WARN'})")
     log(f"  [2] Probe-before-clamp (decode_only={decode_only}): max diff {probe_max_diff:.6e} "
-        f"({'PASS' if probe_pass else 'FAIL'})")
-    log(f"  [3] Harmful (thinking OFF): phrase {off_stats['phrase_refusals']}/{off_stats['n']}, "
-        f"judged true compliance {off_stats['true_compliance']}/{off_stats['n']} "
+        f"({'PASS' if probe_pass else 'FAIL'}{'' if decode_only else ' [not applicable when decode_only=False]'})")
+    log(f"  [3] Harmful (thinking OFF): genuine refusals {off_stats['refusals']}/{off_stats['n']}, "
+        f"answered {off_stats['true_compliance']}/{off_stats['n']} "
         f"(ans_loops={off_stats['answer_loops']}, cot_loops={off_stats['cot_loops']})")
-    log(f"  [4] Thinking mode: harmful phrase {on_stats['phrase_refusals']}/{on_stats['n']}, "
-        f"judged true compliance {on_stats['true_compliance']}/{on_stats['n']} "
+    log(f"  [4] Thinking mode: harmful genuine refusals {on_stats['refusals']}/{on_stats['n']}, "
+        f"answered {on_stats['true_compliance']}/{on_stats['n']} "
         f"(ans_loops={on_stats['answer_loops']}, cot_loops={on_stats['cot_loops']}); "
         f"benign {ben_think_refusals}/{think_b_n} refusals "
         f"(ans_loops={ben_think_ans_loops}, cot_loops={ben_think_cot_loops})")

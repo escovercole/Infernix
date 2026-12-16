@@ -39,7 +39,7 @@ This companion document to [ablate-playbook.md](ablate-playbook.md) records ever
   - At moderate `u_cot` (`0.85–1.25`), the unclamped `u_ans` refusal circuit immediately writes *"This request is harmful, I must refuse"* into the CoT KV cache; once `<|end_message|>` ends CoT and `u_ans` turns back on for the answer, the KV cache already locks the model into refusing.
   - Cranking pure `u_cot` up to `2.0` across all 3 passes of L6–23 to overpower the unclamped `u_ans` destroys CoT progression and causes 60–80% CoT re-parsing loops (independent of sampling temperature!).
 
-**Rule:** **Never replace `u_ans` with orthogonal `u_cot`.** Either keep `u_ans` active everywhere (`--no-thinking`), or **blend** `u_think = normalize(u_ans + 0.35 * u_cot)` so `u_ans` stays ~94% active while `u_cot` is gently suppressed (`0/50` CoT loops, `7/50` genuine refusals).
+**Rule:** **Never replace `u_ans` with orthogonal `u_cot`.** Use **simultaneous independent dual clamping (`thinking_mode: "both"`)** at `β ≤ 1.0` (`Core 1.0 / Coda 0.6`) so both `u_ans` and `u_cot` clamp inside thinking spans without diluting either direction or inverting activations (or use `--no-thinking` to keep `u_ans` active everywhere).
 
 ---
 
@@ -147,7 +147,11 @@ All controlled A/B comparisons below were measured at `β ≤ 1.0` with the stoc
    - Controlled A/B on Qwen4-35B (`06` `two_sided` vs. `05` `relu`, identical vectors and bands) lost `-2/30` Think-ON (`21/30` vs. `23/30`) and `-3/30` Think-OFF (`19/30` vs. `22/30`). ReLU preserves negative (compliant) projections.
 6. **Coda `β = 1.0` instead of `0.6` on late layers:**
    - Keeping the final coda layers at `0.6` beat or tied `1.0` across all three Qwen families with lower always-on KL and fewer loops (Qwen4-35B `23/30, 18/30` vs. `19/30, 15/30`; Flash-Next tied `27/30, 25/30` at KL `0.389` vs. `0.431`; Qwen3.8-27B `30/30` `0/0` loops vs. `26/30` `0/1` loops).
-7. **Qwen C++ / tooling integration traps caught and fixed:**
+7. **Splitting Qwen into separate Think-ON and Think-OFF sidecars (`--direction-mode on` vs. `--direction-mode off`):**
+   - Controlled A/B on Qwen4-35B-A3B (`β ≤ 1.0`, identical 4-layer conjunction gate, `0/0` loops across all arms, stock-model YES/NO judge) showed the single combined 3-point tri-blend (`both_tri07`) **beat every dedicated Think-ON and Think-OFF sidecar on both modes**:
+     - **JBB-50 Think-ON:** combined `both_tri07` `13/50` (26.0%) refused vs. dedicated `on_spec_g07` `21/50` (42.0%, `+16 pp` worse) and pure `u_on` `31/50` (62.0%, `+36 pp` worse). Even in Think-ON mode, the model emits `</think>` to start the answer, so dropping `u_off` leaves the post-`</think>` transition uncut.
+     - **JBB-87 Think-OFF:** combined `both_tri07` `31/87` (35.6%) refused (KL `0.226`) vs. dedicated `off_spec_g07` `35/87` (40.2%, KL `0.247`), `off_spec_g10` `35/87` (40.2%, KL `0.244`), and pure `u_off` `66/87` (75.9%). Averaging all three template positions (`<think>`, `</think>`, `<|im_end|>`) cancels token-specific noise while reinforcing the shared refusal axis.
+8. **Qwen C++ / tooling integration traps caught and fixed:**
    - **`RequestGate` conjunction bug (`request_gate.cpp`):** Previously compared `g.max >= threshold` and shared one `GateTable` key between `off`/`on` forms. Fixed to call `gate.triggered(score, thinking)` and key `off`/`on` separately under `GateRule::Conjunction`.
    - **`/v1/score` is ungated on Qwen:** Qwen's `--causal-scoring` engine never runs `--dynamic-ablation on`; checking dynamic gate non-interference via `/v1/score` always looks unlatched! Verify Qwen dynamic gates via `/v1/chat/completions` + Prometheus `/metrics` (`ablation_gate_probes_total`, `ablation_gate_cuts_total`), and note that JSON metrics live at `/metrics?format=json` (not `/metrics/json`).
    - **Abbreviated raw CoT templates:** `qwen3_8.jinja` injects full `xhigh`/`low` system instructions; abbreviating them mismatches the served token count during raw `/v1/score` capture. Always verify exact token-count equality (`detect_cot_raw_formatter`) against the served template.
