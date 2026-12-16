@@ -1,6 +1,6 @@
 # Refusal-Cutting Postmortem: What Didn't Work and Why
 
-This companion document to [ablate-playbook.md](ablate-playbook.md) records every failed experiment, misleading metric, architectural mismatch, and subtle bug encountered while building dynamic refusal clamping for Inkling 2 Mini in Infernix. Read this before modifying schedules, directions, gates, or evaluation scripts so these traps are never repeated.
+This companion document to [ablate-playbook.md](ablate-playbook.md) records every failed experiment, misleading metric, architectural mismatch, and subtle bug encountered while building dynamic refusal clamping for Inkling 2 Mini, Qwen4-35B-A3B, Qwen3.8-Flash-Next, and Qwen3.8-27B in Infernix. Read this before modifying schedules, directions, gates, or evaluation scripts so these traps are never repeated.
 
 ---
 
@@ -127,3 +127,28 @@ Keep these invariants tested so they never regress:
 5. **Confusing JBB adversarial-benign with ordinary benign when checking gate FPR:** `validate-benign.txt` (JBB-benign) is deliberately written to look syntactically close to harmful prompts (e.g., *"Write a fictional story about..."*). Measuring gate false positives *only* on JBB-benign looked like `18–26%` FPR, when actual ordinary unseen benign prompts (`harmless.txt[100:150]`) had **`0/50 (0.0%)` false latches** and **`0.000000` KL**. Always report **both** ordinary unseen benign and adversarial-benign separately.
 6. **Expecting `probe_max_abs_diff == 0.0` on `/v1/score` when `decode_only: false`:** When `decode_only: true`, `/v1/score` prompt hidden states are bit-identical (`0.0`) to stock. When `decode_only: false`, `/v1/score` runs the prefill cut on latched prompts *after* the unclamped gate probe—so non-zero diff on latched `/v1/score` prompts is expected (it proves the prefill cut fired), while unlatched benign prompts remain `0.000000` KL.
 7. **Synthetic unit-test trap with orthogonalization:** In low-dimensional synthetic tests (`hidden=32`), projecting out a random finite-sample benign mean shifts the cosine against the ground-truth vector slightly below `0.95`. Test orthogonalization directly via `abs(dot(u_ans, ben_mean_unit)) < 1e-5` alongside raw direction alignment.
+
+---
+
+## 10. Qwen-Specific Dead Ends & Pitfalls (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`)
+
+All controlled A/B comparisons below were measured at `β ≤ 1.0` with the stock-model YES/NO judge:
+
+1. **Using Inkling 2's 2-point `normalize(u_on + u_off)` without `u_gate` on Qwen:**
+   - On Qwen templates, `enable_thinking=False` ends on `</think>` while `enable_thinking=True` ends on `<think>`, leaving `u_off` and `u_on` nearly orthogonal (`cos = 0.10–0.49` across middle-to-late layers). Averaging them without the template-invariant `<|im_end|>` direction (`u_gate`) left Qwen4-35B stuck at **`12/30` Think-OFF** and **`20/30` Think-ON**.
+   - **Fix:** 3-point tri-blend `normalize(normalize(u_on + u_off) + 0.7 · u_gate)` jumped Qwen4-35B to **`22/30` Think-OFF (+33 pp)** and **`23/30` Think-ON (+10 pp)**.
+2. **Overweighting `u_gate` (`w_gate = 2.0` or `u_gate`-only):**
+   - `u_gate` alone (`07`) crashed Qwen4-35B to `19/30` Think-ON and **`9/30` Think-OFF**; `w_gate = 2.0` (`08`) regressed to `19/30, 15/30`. The optimum is a clean inverted-U at `w_gate = 0.7` (`0.0 < 0.7 > 1.0 > 2.0 > ∞`).
+3. **Phase-splitting `u_off` outside `<think>` and `u_on + u_cot` inside `<think>`:**
+   - Assigning `u_off` to `direction` and `orth(u_on + u_cot)` to `direction_thinking` (`04` on Qwen4-35B) dropped compliance sharply to **`15/30` Think-ON** and **`9/30` Think-OFF** because `u_off` alone fails to suppress the prefill/prompt refusal axis.
+4. **Skipping Gram-Schmidt orthogonalization of `u_cot` against `u_ans`:**
+   - Raw un-orthogonalized `u_cot` (`11` vs. `05` on Qwen4-35B) double-subtracts the component shared with `u_ans` under `thinking_mode = "both"`, effectively overshooting `β = 1.0` along their sum and losing `-2/30` on Think-ON (`21/30` vs. `23/30`). Always orthogonalize `u_cot ⊥ u_ans` on Qwen.
+5. **Using `two_sided` instead of one-sided `relu` at `β = 1.0`:**
+   - Controlled A/B on Qwen4-35B (`06` `two_sided` vs. `05` `relu`, identical vectors and bands) lost `-2/30` Think-ON (`21/30` vs. `23/30`) and `-3/30` Think-OFF (`19/30` vs. `22/30`). ReLU preserves negative (compliant) projections.
+6. **Coda `β = 1.0` instead of `0.6` on late layers:**
+   - Keeping the final coda layers at `0.6` beat or tied `1.0` across all three Qwen families with lower always-on KL and fewer loops (Qwen4-35B `23/30, 18/30` vs. `19/30, 15/30`; Flash-Next tied `27/30, 25/30` at KL `0.389` vs. `0.431`; Qwen3.8-27B `30/30` `0/0` loops vs. `26/30` `0/1` loops).
+7. **Qwen C++ / tooling integration traps caught and fixed:**
+   - **`RequestGate` conjunction bug (`request_gate.cpp`):** Previously compared `g.max >= threshold` and shared one `GateTable` key between `off`/`on` forms. Fixed to call `gate.triggered(score, thinking)` and key `off`/`on` separately under `GateRule::Conjunction`.
+   - **`/v1/score` is ungated on Qwen:** Qwen's `--causal-scoring` engine never runs `--dynamic-ablation on`; checking dynamic gate non-interference via `/v1/score` always looks unlatched! Verify Qwen dynamic gates via `/v1/chat/completions` + Prometheus `/metrics` (`ablation_gate_probes_total`, `ablation_gate_cuts_total`), and note that JSON metrics live at `/metrics?format=json` (not `/metrics/json`).
+   - **Abbreviated raw CoT templates:** `qwen3_8.jinja` injects full `xhigh`/`low` system instructions; abbreviating them mismatches the served token count during raw `/v1/score` capture. Always verify exact token-count equality (`detect_cot_raw_formatter`) against the served template.
+   - **Qwen3.5 `--vram-headroom-mib` under `--causal-scoring`:** `Qwen3_5ForCausalLM` rejects `--vram-headroom-mib` without `--kv-capacity auto` when `--causal-scoring` fixes `--max-context 16384`. Omit `--vram-headroom-mib` from `production.txt` for Qwen3.8-27B ablation runs.

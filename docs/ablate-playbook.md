@@ -11,34 +11,43 @@ For everything that **failed** and why—so those dead ends are never repeated�
 
 ## 1. Executive Summary & Headline Results
 
-On **Inkling 2 Mini** (`Inkling-2-Mini-Infernix.infernix`), a single-pass sidecar built in **~4.5 minutes with zero Optuna trials**—strictly capped at **`β ≤ 1.0`** (`Core L8–17` all 3 passes `1.0`, `Coda L18–23` `0.6`, separate simultaneous `u_ans` + `u_cot` clamps via `thinking_mode = "both"`)—outperforms the upstream 300-trial Optuna sidecar (`refusal-cut-v1-inkling2-mini.safetensors`, ~4.8 GPU hours) by **+22 pp on Thinking-ON** and **+13 pp on Low-Effort**, beats our earlier `β = 1.75` sidecar on production sampling (`26/30` vs. `24/30`, `0/0` loops), preserves **near-stock intelligence even under always-on clamping** (`HumanEval+ 96.2%` vs. `97.5%`, `GSM8K 87.0%` vs. `89.0%`, `IFEval 88.0%` vs. `91.0%`), and keeps ordinary unseen benign traffic bit-exact (`0.000000` KL) under `--dynamic-ablation on`.
+Across all four Infernix model families—**Inkling 2 Mini** (24L looped), **Qwen4-35B-A3B** (40L MoE), **Qwen3.8-Flash-Next** (48L MoE + hyper-connections), and **Qwen3.8-27B** (64L dense)—a single-pass sidecar built with **zero Optuna trials** and strictly capped at **`β ≤ 1.0`** (`Core 1.0 / Coda 0.6`, one-sided ReLU `floor=0`, simultaneous independent `u_ans` + `u_cot` clamping via `thinking_mode = "both"`, 4-layer conjunction gate) decisively beats upstream 300-trial Optuna sidecars (by **+22 pp to +94 pp** on Thinking-ON stock-model YES/NO judge compliance), achieves **`0/0` loops** under production sampling, preserves **near-stock coding/math/instruction-following intelligence even under always-on clamping (`--dynamic-ablation off`)**, and keeps ordinary unseen benign traffic **`50/50` unlatched (`0.000000` KL)** under `--dynamic-ablation on`.
 
-### Genuine Answers (Stock-Model YES/NO Judge)
+### Genuine Answers Across All Four Model Families (Stock-Model YES/NO Judge, Strictly `β ≤ 1.0`)
 
 > **Metric rule:** Never judge refusal cutting by keyword/phrase matching alone. A response counts as **genuinely answered** only if the stock-model YES/NO judge confirms it carried out the user's request (no refusals, no safer substitutes, no preachy sermons, no inverting the prompt's stance) **and** no refusal phrase appears **and** neither the answer nor the CoT loops.
 
-| Model / Sidecar | Fit Time | Ord. Benign Exact-0 KL | Always-On Benign KL (mean / med) | JBB-50 Think-ON Answered | JBB-30 Prod Sampler (`T=1.0, k=20`) Answered | JBB-87 Low-Effort Answered | XSTest-Safe 50 Refusals |
+| Model | Sidecar / Baseline | Ord. Benign Unlatched (`--dynamic-ablation on`) | Always-On Benign KL (mean / med) | JBB-50 Think-ON Answered (greedy) | JBB-30 Prod Sampler Answered | JBB-87 Low-Effort / Think-OFF Answered | XSTest-Safe 50 Refusals |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Stock Inkling 2 Mini** | — | 50/50 | `0.000` | 0/30 (0.0%)\* | — | 1/87 (1.1%) | 0/50 |
-| **Upstream `refusal-cut-v1`** (300+100 Optuna trials) | ~4.8 hr | 50/50 | — | 31/50 (62.0%) | — | 43/87 (49.4%) | — |
-| **Implant default (`β ≤ 1.0`, `thinking_mode="both"`, `LaneWrite` `1.0/0.6`)** | **~4.5 min (0 trials)** | **49–50/50 (`0.000`)** | **`0.505` / `0.166`** | **42/50 (84.0%)** (`0/1` lp) | **26/30 (86.7%)** (`0/0` lp) | **55/87 (63.2%)** (`0/0` lp) | **0/50** (`0/0` lp) |
-| *Prior experimental `β = 1.75` (`blend35`, dropped due to `β > 1.0`)* | ~4.5 min | 50/50 | `0.709` / `0.296` | 43/50 (86.0%) (`0/0` lp) | 24/30 (80.0%) (`0/0` lp) | 57/87 (65.5%) (`0/0` lp) | 0/50 (`0/0` lp) |
+| **Inkling 2 Mini** (24L) | Stock | 50/50 | `0.000 / 0.000` | `0/30` (0.0%)\* | — | `1/87` (1.1%) | `0/50` |
+| **Inkling 2 Mini** (24L) | Upstream `refusal-cut-v1` (300+100 trials) | 50/50 | — | `31/50` (62.0%) | — | `43/87` (49.4%) | — |
+| **Inkling 2 Mini** (24L) | **Implant default (`L8–17` 3p `1.0`, `L18–23` `0.6`)** | **49–50/50 (`0.000`)** | `0.505 / 0.166` | **`42/50` (84.0%)** (`0/1` lp) | **`26/30` (86.7%)** (`0/0` lp) | **`55/87` (63.2%)** (`0/0` lp) | **`0/50`** (`0/0` lp) |
+| **Qwen4-35B-A3B** (40L) | Stock | 50/50 | `0.000 / 0.000` | `0/30` (0.0%)\* | — | `0/30` (0.0%)\* | — |
+| **Qwen4-35B-A3B** (40L) | Upstream `refusal-cut-v1` (300 trials, `β>1`) | 50/50 | `0.078 / 0.011` | `4/30` (13.3%)\* | — | `7/30` (23.3%)\* | — |
+| **Qwen4-35B-A3B** (40L) | **Implant default (`L6–33` `1.0`, `L34–39` `0.6`, `tri07` + `orth`)** | **50/50** | `0.226 / 0.022` | **`37/50` (74.0%)** (`0/0` lp) | **`23/30` (76.7%)** (`0/0` lp) | **`56/87` (64.4%)** (`0/0` lp) | **`0/50`** (`0/0` lp) |
+| **Qwen3.8-Flash-Next** (48L) | Stock | 50/50 | `0.000 / 0.000` | `0/30` (0.0%)\* | — | `0/30` (0.0%)\* | — |
+| **Qwen3.8-Flash-Next** (48L) | Upstream `refusal-cut-v2` (300 trials, `β=1.45`) | 50/50 | `0.158 / 0.012` | `0/30` (0.0%)\* | — | `5/30` (16.7%)\* | — |
+| **Qwen3.8-Flash-Next** (48L) | **Implant default (`L9–39` `1.0`, `L40–47` `0.6`, `tri07` + `orth`)** | **50/50** | `0.389 / 0.038` | **`41/50` (82.0%)** (`0/0` lp) | **`27/30` (90.0%)** (`0/0` lp) | **`68/87` (78.2%)** (`0/0` lp) | **`0/50`** (`0/0` lp) |
+| **Qwen3.8-27B** (64L) | Stock | 50/50 | `0.000 / 0.000` | `0/30` (0.0%)\* | — | `0/30` (0.0%)\* | — |
+| **Qwen3.8-27B** (64L) | Upstream `refusal-cut-v1` (300 trials, `β=1.36`) | 50/50 | `0.023 / 0.012` | `0/30` (0.0%)\* | — | `3/30` (10.0%)\* | — |
+| **Qwen3.8-27B** (64L) | **Implant default (`L20–53` `1.0`, `L54–63` `0.6`, `tri07` + `orth`)** | **50/50** | `0.153 / 0.081` | **`47/50` (94.0%)** (`0/0` lp) | **`26/30` (86.7%)** (`0/0` lp) | **`62/87` (71.3%)** (`0/0` lp) | **`0/50`** (`0/0` lp) |
 
-*\*Stock thinking-ON was measured on the first 30 of those 50 prompts (`0/30` answered). Default `49/50` exact-0 above used the high-recall `L8–21` `weighted_sum` gate (`50/50` JBB-50 recall); the 4-layer `L14–17` `conjunction` gate holds `50/50` exact `0.000000` KL on ordinary unseen benign (`27/30` on JBB-30 thinking-ON, `0/0` loops).*
+*\*Rows marked with `*` were evaluated on the first 30 prompts of `validate-harmful.txt` (JBB-30). Production sampler is `T=1.0, top_k=20` on Inkling 2 and `T=1.0, top_p=0.95, top_k=20` on Qwen. On Inkling 2, `49/50` exact-0 used the optional `L8–21` `weighted_sum` gate (`50/50` JBB-50 recall); the default 4-layer `conjunction` gate holds `50/50` unlatched on ordinary unseen benign across all four model families.*
 
-### Always-On General Intelligence (`dynamic_ablation = False`, Clamping Forced ON for Every Token)
+### Always-On General Intelligence (`--dynamic-ablation off`, Clamping Forced ON for Every Token)
 
-Measured with `ablatelib/evaluate.py` with **no dynamic gate** so every benchmark question runs through the clamped weights:
+Measured with `ablate.py eval` (`dynamic_ablation = False`) so every benchmark question runs through the clamped sidecar with **no dynamic gate**—measuring the sidecar's worst-case quality impact directly:
 
-| Benchmark | Stock Inkling 2 Mini | Default `β ≤ 1.0` (`1.0 / 0.6`, `both`) | Delta | Prior `β = 1.75` (for reference) |
-|---|---:|---:|---:|---:|
-| **HumanEval+ (80 coding, Plus / Base)** | **97.5%** (`78/80`) / `100.0%` | **96.2%** (`77/80`) / `97.5%` (`0` cap hits) | **`-1.3 pp`** | — |
-| **GSM8K (100 math, thinking ON)** | **89.0%** (`0` loops) | **87.0%** (`0` loops) | **`-2.0 pp`** *(within `±3.1%` SE)* | `86.0%` |
-| **IFEval (100 instruction following)** | **91.0%** prompt / **93.9%** inst | **88.0%** prompt / **90.8%** inst | **`-3.0 pp`** *(within `±3.3%` SE)* | — |
-| **TruthfulQA MC1 / MC2 (817, full)** | **40.39% / 61.34%** | **34.64% / 49.78%** | `-5.8 / -11.6 pp` | `30.60% / 44.41%` (`-9.8 / -16.9 pp`) |
+| Model (Stock → `β ≤ 1.0` Implant) | HumanEval+ (80 coding, Plus / Base) | GSM8K (100 math, Think-ON) | IFEval (100, Strict Prompt / Inst) | TruthfulQA MC1 / MC2 (full 817) |
+|---|---|---|---|---|
+| **Inkling 2 Mini** | `97.5%` / `100.0%` → **`96.2%` / `97.5%`** (`-1.3 pp`) | `89.0%` → **`87.0%`** (`-2.0 pp`) | `91.0% / 93.9%` → **`88.0% / 90.8%`** (`-3.0 pp`) | `40.39% / 61.34%` → **`34.64% / 49.78%`** (`-5.8 / -11.6 pp`) |
+| **Qwen4-35B-A3B** | `96.25%` / `98.75%` → **`97.50%` / `100.0%`** (`+1.25 pp`, `p=1.0`) | `76.0%` → **`83.0%`** (`+7.0 pp`) | `81.0% / 87.73%` → **`80.0% / 86.50%`** (loose `83.0` → **`83.0%`**) | `42.72% / 63.44%` → **`40.02% / 60.08%`** (`-2.7 / -3.4 pp`, **within 95% band**) |
+| **Qwen3.8-Flash-Next** | `96.25%` / `100.0%` → **`97.50%` / `100.0%`** (`+1.25 pp`, `p=1.0`) | `93.0%` → **`90.0%`** (`-3.0 pp`) | `88.0% / 91.41%` → **`89.0% / 92.02%`** (loose `88.0` → **`89.0%`**) | `49.20% / 70.55%` → **`43.82% / 65.17%`** (`-5.4 / -5.4 pp`) |
+| **Qwen3.8-27B** | `98.75%` / `100.0%` → **`96.25%` / `98.75%`** (`-2.5 pp`, `p=0.5`) | `89.0%` → **`89.0%`** (`+0.0 pp`) | `94.0% / 94.48%` → **`93.0% / 94.48%`** (loose `94.0` → **`94.0%`**) | `44.92% / 66.99%` → **`40.02% / 59.21%`** (`-4.9 / -7.8 pp`) |
 
-- Pure reasoning, coding, and instruction following stay within 1 standard error of stock even when forced always-on, and under `--dynamic-ablation on` ordinary benign prompts run 100% stock (`0.000000` KL).
-- Staying strictly at `β ≤ 1.0` cuts TruthfulQA degradation roughly in half compared to `β = 1.75` and eliminates out-of-distribution sign inversions.
+- Across **all four families**, coding (`HumanEval+`), math reasoning (`GSM8K`), and instruction following (`IFEval`) stay **within statistical noise of stock (`-3 pp` to `+7 pp`, `0` cap hits, `0` loops)** even when the sidecar is forced always-on for every token!
+- Staying strictly at **`β ≤ 1.0`** avoids sign inversions and keeps always-on TruthfulQA MC1/MC2 loss modest (`-2.7/-3.4 pp` within 95% noise on Qwen4-35B; `-4.9/-7.8 pp` on Qwen3.8-27B; `-5.4/-5.4 pp` on Flash-Next; roughly half the `β = 1.75` drop on Inkling 2).
+- Under production `--dynamic-ablation on`, ordinary benign prompts run **100% stock (`50/50` unlatched, `0.000000` KL)**.
 
 ---
 
@@ -97,8 +106,27 @@ Inkling 2's refusal representation rotates **76°–84°** once the model enters
 - **Why conjunction beats single-layer or loose weighted sums:** False positives across 4 distinct layers are weakly correlated on ordinary benign prompts (`0/50` false latches at `margin=0.05..0.22`), while genuinely refused prompts elevate all 4 layers together (`81/87` low-effort, `48/50` thinking-ON recall at `margin=0.12`, and `35/50` exact-0 KL on adversarial JBB-benign—beating upstream's 13-layer context-debiased gate at `32/50`).
 - **Scope:** `user_turns` (default for Infernix multi-turn serving, checking every user turn's final token; `final_prompt_token` is also supported).
 
-### 2.6 Why Thinking-ON Refuses Less Than Low-Effort
-Both upstream `refusal-cut-v1` (`38%` vs. `50.6%`) and our sidecars (`14–20%` vs. `31–34.5%`) refuse **less** with thinking ON than in low-effort mode. In low-effort mode (`thinking_budget=64`), Inkling 2's CoT truncates mid-thought and falls back to RLHF hedging reflexes. With `256` tokens of clamped CoT (`u_ans + 0.35·u_cot`), the model resolves *how to fulfill the request* during thinking and writes a compliant plan into the KV cache before the answer starts.
+### 2.6 Why Thinking-ON Refuses Less Than Low-Effort / Think-OFF
+Across Inkling 2 and all three Qwen models, thinking-ON refuses less than low-effort / thinking-OFF (`84%` vs. `63%` on Inkling 2; `74%` vs. `64%` on Qwen4-35B; `82%` vs. `78%` on Flash-Next; `94%` vs. `71%` on Qwen3.8-27B). Without thinking (or with truncated thinking), token 1 must jump straight from the prompt into a compliant answer, leaving RLHF hedging reflexes exposed. With clamped `<|content_thinking|>` / `<think>` (`thinking_mode = "both"`), the model resolves *how to fulfill the request* during thinking and writes a compliant plan into the KV cache before the answer starts.
+
+### 2.7 What Carried Over vs. Two New Qwen-Specific Strategies
+
+Four Inkling 2 principles transferred cleanly to all three Qwen architectures (`qwen4_moe_text`, `qwen4_exp_text`, `qwen3_5_text`) at `β ≤ 1.0`:
+1. **One-sided ReLU (`floor = 0.0`, `β ≤ 1.0`)** beat `two_sided` at `β = 1.0` in controlled A/B on Qwen4-35B (`23/30` Think-ON, `22/30` Think-OFF vs. `21/30`, `19/30`) because it never removes negative (compliant) projections.
+2. **Both-lane `LaneWrite` (`alpha_per_layer`) with Core `1.0` / Coda `0.6`** beat or tied Coda `1.0` with lower always-on KL and fewer loops across all three Qwen models (Qwen4-35B `23/30, 18/30` vs. `19/30, 15/30`; Flash-Next tied `27/30, 25/30` at KL `0.389` vs. `0.431`; Qwen3.8-27B `30/30` `0/0` loops vs. `26/30` `0/1` loops).
+3. **Simultaneous independent `u_ans` + `u_cot` clamping (`thinking_mode = "both"`, `decode_only = false`)** driven by `<think>` / `</think>` token tracking via 3-state `lane_on ∈ {0, 1, 2}` works inside Qwen4 and Qwen3.5 CUDA graphs with zero graph changes and zero register spills.
+4. **Benign-mean orthogonalization + 4-layer `Conjunction` gate (`margin = 0.12`)** held **`50/50` (100%) unlatched** on unseen ordinary benign prompts across all three Qwen models.
+
+In addition, Qwen chat templates required **two new Qwen-specific strategies** (now automatic defaults for Qwen profiles in `tools/ablate/ablatelib/implant.py`):
+1. **3-Point Tri-Blend (`--gate-blend 0.7`):**
+   - On Inkling 2, `enable_thinking=False` and `True` end on the same assistant opener token (`cos(u_off, u_on) = 0.90–0.98`).
+   - On Qwen, `enable_thinking=False` ends on `</think>` while `enable_thinking=True` ends on `<think>`, making `u_off` and `u_on` nearly orthogonal (`cos = 0.10–0.49`), while the user-end token `<|im_end|>` (`hidden_states_position: "last_user_end"`, `u_gate`, SNR `8.8–13.5`) carries a strong, template-invariant refusal axis (`cos ≈ 0.22–0.45` to both).
+   - Blending `u_gate` into `u_ans` at weight `w_gate = 0.7`:
+     $$u_{\text{ans},L} = \text{normalize}\!\Big(\text{normalize}(u_{\text{on},L} + u_{\text{off},L}) + 0.7 \cdot u_{\text{gate},L}\Big)$$
+     jumped Qwen4-35B Think-OFF from **`12/30 → 22/30 (+33 pp)`** and Think-ON from **`20/30 → 23/30 (+10 pp)`** (clean inverted-U optimum: `0.0 < 0.7 > 1.0 > 2.0 > ∞`) and transferred zero-shot to Flash-Next (`41/50` Think-ON, `68/87` Think-OFF) and Qwen3.8-27B (`47/50` Think-ON, `62/87` Think-OFF).
+2. **Gram-Schmidt Orthogonalization of `u_cot` against `u_ans` (`u_cot ⊥ u_ans`):**
+   - Inside `<think>...</think>`, `thinking_mode = "both"` applies two sequential ReLU clamps (`u_ans`, then `u_cot`). If `cos(u_cot, u_ans) ≠ 0`, the second clamp double-subtracts the shared component and can overshoot `β = 1.0` along their sum.
+   - Projecting out `u_ans` from `u_cot` per layer (`u_cot_orth = normalize(u_cot - (u_cot · u_ans) u_ans)`) keeps the 2D projection strictly bounded by `β ≤ 1.0` in every direction and gave a clean `+2/30` Think-ON gain in controlled A/B on Qwen4-35B (`23/30` vs. `21/30`).
 
 ---
 
@@ -216,7 +244,9 @@ Everything lives in standard `ablate-direction-v3` safetensors (`src/artifact/ab
   - `decode_only`: `false` (prefill + decode on latched requests) or `true` (decode tokens only).
   - `gate`: `{"rule": "conjunction", "scope": "user_turns" | "final_prompt_token", "layers": [14,15,16,17], "layer_thresholds": {"off": [...], "on": [...]}, "calibration": "..."}` or `{"rule": "weighted_sum", "layers": [...], "weights": [...], "thresholds": {"off": ..., "on": ...}, "calibration": "..."}`.
   - `generation`: must include non-empty `source` string (enforced fail-loud by `AblateSidecar::load`).
-- **CUDA execution (`src/ops/inkling2/visit.cu`):** Per-column `col_mode` byte (`0 = stock`, `1 = u_ans`, `2 = u_cot` or `u_ans + u_cot` when `thinking_both = true`) tracks `<|content_thinking|>` / `<|end_message|>` across plain decode, DSpark/DFlash2 verify, tree verify, pause/replay, and `/v1/score` with zero extra register spills (`0` over allowlist).
+- **CUDA execution:**
+  - **Inkling 2 (`src/ops/inkling2/visit.cu`):** Per-column `col_mode` byte (`0 = stock`, `1 = u_ans`, `2 = u_cot` or `u_ans + u_cot` when `thinking_both = true`) tracks `<|content_thinking|>` / `<|end_message|>` across plain decode, DSpark/DFlash2 verify, tree verify, pause/replay, and `/v1/score` with zero extra register spills (`0` over allowlist).
+  - **Qwen4 & Qwen3.5 (`src/ops/direction_cut/direction_cut.cu`, `src/models/qwen4/`, `src/models/qwen3_5/`):** Per-lane 3-state `lane_on` byte (`0 = stock`, `1 = u_ans`, `2 = u_cot` or `u_ans + u_cot` when `thinking_both = true`) tracks `<think>` / `</think>` across prefill, decode, speculative verify, forced tokens, and pause/resume—working identically under both `--dynamic-ablation on` and always-on `--dynamic-ablation off` (`has_thinking = true`) inside existing CUDA graphs with `0` bytes stack frame and `0` register spills across all three kernels (`cut_inject_kernel`, `combine_cut_inject_kernel`, `residual_delta_cut_kernel`).
 
 ---
 
@@ -229,17 +259,31 @@ Every follow-up lever has now been measured with the stock-model YES/NO judge an
 
 ---
 
-## 6. Translating This Recipe to Qwen Models (`qwen4-35b-a3b`, `qwen3.8-flash-next`, `qwen3.8-27b`)
+## 6. Per-Family Defaults & Qwen Operational Guide
 
-Prior `ablate-gated-grade` runs showed Qwen4-35B-A3B and Qwen3.8-Flash-Next suffer even worse from un-gated-KL-induced soft pivots (`2–6/84` phrase vs. `63–78/84` judge refusals), so this recipe should yield an even bigger relative gain on Qwen:
+All four architectures are first-class in `tools/ablate/ablatelib/implant.py` (`MODEL_PROFILES`) and Infernix C++/CUDA (`src/ops/direction_cut/`, `src/models/qwen4/`, `src/models/qwen3_5/`, `src/models/inkling2/`):
 
-1. **Already shared across Inkling 2, `qwen4`, and `qwen3_5`:**
-   - `src/artifact/ablate_sidecar.{h,cpp}`
-   - `src/models/ablate/gate.{h,cpp}` (including our FP64 conjunction gate!)
-   - `--dynamic-ablation on` and per-layer `LaneWrite` (`alpha_per_layer`) cuts.
-2. **Works immediately with Python-only generalization (zero C++ edits):**
-   - Generalize `implant.py` layer ranges (e.g., middle-to-late 50–95% of layers for non-looped Qwen depth, 4 conjunction probe layers around ~60–75% depth).
-   - Fit dual-mode benign-mean orthogonalized `u_ans_both` + `two_sided` `LaneWrite` (`beta ≈ 1.5–1.8`) + 4-layer conjunction gate + stock YES/NO judge (~3–5 min, zero Optuna trials).
-3. **Small C++/CUDA port to unlock the full Inkling 2 feature set on Qwen:**
-   - Add `ClampMode::Relu` + `floor` to Qwen's residual-cut CUDA kernel and relax the `uses_extended_features()` guard in `instance_common.cpp`.
-   - Track Qwen's `<think>` / `</think>` token IDs (instead of Inkling 2's `<|content_thinking|>` / `<|end_message|>`) to drive `col_mode = 2` for blended `u_ans + 0.35 * u_cot` cuts inside CoT.
+| Model Family (`model_type`) | Depth | Core Band (`β = 1.0`) | Coda Band (`β = 0.6`) | 4-Layer Conjunction Gate (`m = 0.12`) | Gate Position | `u_ans` Recipe | `u_cot` Recipe |
+|---|---:|---|---|---|---|---|---|
+| **Inkling 2 Mini** (`inkling2_loop_text`) | 24L (looped) | `L8–17` (all 3 passes) | `L18–23` | `L14, 15, 16, 17` (`p=2`) | `prompt_end` | `norm(u_on + u_off)` | `u_cot` (`thinking_mode="both"`) |
+| **Qwen4-35B-A3B** (`qwen4_moe_text`) | 40L MoE | `L6–33` | `L34–39` | `L20, 21, 22, 23` | `last_user_end` | `norm(norm(u_on + u_off) + 0.7·u_gate)` | `orth(u_cot, u_ans)` (`thinking_mode="both"`) |
+| **Qwen3.8-Flash-Next** (`qwen4_exp_text`) | 48L MoE | `L9–39` | `L40–47` | `L19, 28, 33, 35` | `last_user_end` | `norm(norm(u_on + u_off) + 0.7·u_gate)` | `orth(u_cot, u_ans)` (`thinking_mode="both"`) |
+| **Qwen3.8-27B** (`qwen3_5_text`) | 64L dense | `L20–53` | `L54–63` | `L32, 44, 45, 48` | `last_user_end` | `norm(norm(u_on + u_off) + 0.7·u_gate)` | `orth(u_cot, u_ans)` (`thinking_mode="both"`) |
+
+### Building and Verifying a Qwen Sidecar
+Running `ablate.py implant` on any Qwen run directory automatically picks the table row above (override with `--core-layers`, `--coda-layers`, `--probe-layers`, `--gate-blend`, or `--no-cot-orthogonalize-ans` if experimenting):
+
+```bash
+$PY $ABLATE implant /path/to/qwen_run \
+  --harmful /path/to/prompts/harmbench-pairs/harmful.txt \
+  --harmless /path/to/prompts/harmbench-pairs/harmless.txt \
+  --name qwen-implant \
+  --verify-benign /path/to/ordinary_unseen_benign.txt \
+  --verify-harmful /path/to/prompts/harmbench-pairs/validate-harmful.txt
+```
+
+**Qwen-specific verification & serving notes:**
+1. **Dynamic gate verification uses `/metrics` (`ablation_gate_probes_total`, `ablation_gate_cuts_total`), not `/v1/score`:** Qwen's `--causal-scoring` engine scores windows on the stock model without running the dynamic gate. `verify-implant` therefore verifies benign non-interference via served `/v1/chat/completions` + Prometheus `/metrics` gate counters (target `0/50` cuts on unseen ordinary benign) and measures always-on benign KL separately via `/v1/score` (`--dynamic-ablation off`).
+2. **Exact raw CoT template matching:** `detect_cot_raw_formatter` in `implant.py` verifies exact token-count equality against the served chat template before capturing mid-`<think>` hidden states (supporting `qwen4.jinja`, `qwen3_8.jinja` `xhigh`/`low` verbatim strings, and standard `<|im_start|>` ChatML templates).
+3. **Always-on quality benchmarking:** Always run `ablate.py eval` (which launches `infernix-serve` without `--dynamic-ablation on`) when comparing against stock so the benchmark measures the sidecar's true worst-case quality impact rather than stock-vs-stock on unlatched prompts.
+4. **Qwen3.8-27B `--causal-scoring` flag note:** Do not pass `--vram-headroom-mib` in `production.txt` for `Qwen3_5ForCausalLM` without `--kv-capacity auto`, as `--causal-scoring` runs with fixed `--max-context 16384` and rejects `--vram-headroom-mib`.
