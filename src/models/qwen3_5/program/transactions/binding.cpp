@@ -273,7 +273,15 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
     // The rows' earlier appends belonged to other requests.
     clear_unpackable(state);
     write_loop_lane(state);
-    write_ablation_lane(state, request.ablation.cut());
+    request.ablation_thinking     = false;
+    request.ablation_thinking_pos = 0;
+    if (request.lifecycle == Lifecycle::Active) {
+        sync_ablation_lane_decode(state, request);
+    } else {
+        const bool prefill_cut =
+            (gate_ == nullptr ? static_cast<bool>(parameters.ablate) : request.ablation.cut()) && !ablation_decode_only();
+        write_ablation_lane(state, prefill_cut ? 1U : 0U);
+    }
     refresh_state_views(state);
     request.permit   = tx.first_unit;
     request.recovery = tx.recovery;

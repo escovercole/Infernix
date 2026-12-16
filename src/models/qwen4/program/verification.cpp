@@ -351,6 +351,7 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
             lane.history.push_back(token);
             if (lane.proposer) { lane.proposer->append(token); }
         }
+        sync_lane_ablation_decode(lane, index);
         fold_rows[row].commit_columns = k;
         lane.state_tokens += static_cast<std::uint32_t>(k);
         if (d.terminal) {

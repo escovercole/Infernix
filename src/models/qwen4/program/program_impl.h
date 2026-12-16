@@ -670,6 +670,8 @@ public:
         // selects its source as a binding would).
         AblationGate ablation;
         std::shared_ptr<const BasePlanImpl> ablation_base;
+        bool ablation_thinking            = false; // true while lane is inside <think>...</think>
+        std::size_t ablation_thinking_pos = 0;     // scanned prefix of lane.history for thinking state
     };
 
     // Everything the Program allocates on the device besides the expert frames; validates the
@@ -3209,7 +3211,14 @@ private:
     [[nodiscard]] static std::uint64_t ablation_trailing_extra(const qwen3_5::PreparedPromptData& prompt, bool cut);
     // At binding: the lane takes the request's gate (a paused request's own) and its cut byte.
     void ablation_bind(Lane& lane, std::uint32_t index, const BasePlanImpl& base, const ResumeStateImpl* resume);
-    void set_lane_cut(std::uint32_t index, bool cut);
+    void set_lane_mode(std::uint32_t index, std::uint8_t mode);
+    void sync_lane_ablation_decode(Lane& lane, std::uint32_t index);
+    [[nodiscard]] bool ablation_has_thinking() const noexcept {
+        return parameters_.ablate && parameters_.ablate->has_thinking;
+    }
+    [[nodiscard]] bool ablation_decode_only() const noexcept {
+        return parameters_.ablate && parameters_.ablate->decode_only;
+    }
     // Whether a source at `frontier` may serve a request with gate `g` (an undecided one's next user message's end
     // must be computed; a cut one takes no snapshot inside its prompt's first block, whose key is its tokens alone).
     [[nodiscard]] static bool ablation_source_allowed(const AblationGate& g, std::uint32_t frontier) noexcept;

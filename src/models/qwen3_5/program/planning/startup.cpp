@@ -549,6 +549,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         out.drafter_bytes = builder.finish() - before;
     }
 
+    const bool need_ablate_lanes =
+        plan.dynamic_ablation ||
+        (!plan.causal_scoring && parameters.model.ablate() != nullptr &&
+         (parameters.model.ablate()->sidecar.has_thinking || parameters.model.ablate()->sidecar.decode_only));
     out.round = qwen3_5::begin_round_state_layout(
         builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.hidden_size),
                                          .output_rows    = dimension(config.vocab_size),
@@ -564,8 +568,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .loop_lanes     = config.loop && config.loop->contrasts()
                                                                ? std::max(plan.max_concurrency, 1U)
                                                                : 0U,
-                                         .ablate_lanes   = plan.dynamic_ablation ? std::max(plan.max_concurrency, 1U)
-                                                                                 : 0U});
+                                         .ablate_lanes   = need_ablate_lanes ? std::max(plan.max_concurrency, 1U)
+                                                                             : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");

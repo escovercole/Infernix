@@ -35,13 +35,25 @@ namespace infernix::models::qwen4::detail {
 namespace pc = runtime::prefix_cache;
 
 void ProgramImpl::init_ablation(std::uint64_t& allocated) {
-    if (options_.ablation_gate == nullptr) { return; }
-    // A causal scoring Program under the option scores every window on the stock model: its lane bytes stay 0, so
-    // every prompt call runs the plain injects (Forward::cut_call_for), and no request is gated.
+    const bool need_lanes = options_.ablation_gate != nullptr ||
+                            (parameters_.ablate && (parameters_.ablate->has_thinking || parameters_.ablate->decode_only));
+    if (!need_lanes) { return; }
+    // A causal scoring Program under --dynamic-ablation or decode_only scores every window on the stock model: its
+    // lane bytes stay 0, so every prompt call runs the plain injects (Forward::cut_call_for), and no request is gated.
+    // Under always-on has_thinking without decode_only, causal scoring uses mode 1 (answer cut).
     if (options_.causal_scoring) {
         allocate(gate_lanes_, plan_.gate_lanes, allocated);
-        gate_lanes_.fill(0);
-        gate_lanes_host_.assign(options_.max_concurrency, 0);
+        const std::uint8_t mode =
+            (options_.ablation_gate != nullptr || ablation_decode_only()) ? 0U : 1U;
+        gate_lanes_.fill(mode);
+        gate_lanes_host_.assign(options_.max_concurrency, mode);
+        return;
+    }
+    if (options_.ablation_gate == nullptr) {
+        allocate(gate_lanes_, plan_.gate_lanes, allocated);
+        const std::uint8_t mode = ablation_decode_only() ? 0U : 1U;
+        gate_lanes_.fill(mode);
+        gate_lanes_host_.assign(options_.max_concurrency, mode);
         return;
     }
     gate_ = options_.ablation_gate;
@@ -49,8 +61,11 @@ void ProgramImpl::init_ablation(std::uint64_t& allocated) {
         throw std::logic_error("Qwen4: --dynamic-ablation needs a generation Program off the lossless route and the "
                                "chat template's message tokens");
     }
-    if (!parameters_.ablate || gate_->direction.size() != gate_->layers.size() * c_.hidden_size ||
-        gate_->weights.size() != gate_->layers.size() ||
+    const bool rule_ok = gate_->rule == artifact::AblateSidecar::GateRule::Conjunction
+                             ? (gate_->layer_thresholds_off.size() == gate_->layers.size() &&
+                                gate_->layer_thresholds_on.size() == gate_->layers.size())
+                             : (gate_->weights.size() == gate_->layers.size());
+    if (!parameters_.ablate || gate_->direction.size() != gate_->layers.size() * c_.hidden_size || !rule_ok ||
         std::any_of(gate_->layers.begin(), gate_->layers.end(), [&](std::uint32_t l) { return l >= c_.stored_layers(); })) {
         throw std::logic_error("Qwen4: --dynamic-ablation's gate does not match the model");
     }
@@ -62,6 +77,27 @@ void ProgramImpl::init_ablation(std::uint64_t& allocated) {
 }
 
 std::vector<GateTurn> ProgramImpl::gate_turns(const qwen3_5::PreparedPromptData& prompt) const {
+    if (gate_ != nullptr && gate_->scope == artifact::AblateSidecar::GateScope::FinalPromptToken) {
+        if (prompt.token_ids.empty()) { return {}; }
+        std::uint64_t h = 0xcbf29ce484222325ULL;
+        for (const TokenId tok : prompt.token_ids) {
+            h ^= static_cast<std::uint32_t>(tok);
+            h *= 0x100000001b3ULL;
+        }
+        const auto pos = static_cast<std::uint32_t>(prompt.token_ids.size() - 1U);
+        std::uint64_t key = h ^ (std::uint64_t{pos} * 0x9E3779B97F4A7C15ULL);
+        if (!prompt.vision_items.empty()) {
+            std::uint64_t cumulative = 0;
+            for (const qwen3_5::detail::VisionTokenRange& r : qwen3_5::detail::vision_ranges(prompt)) {
+                cumulative = qwen3_5::detail::accumulate_vision(cumulative, r.key);
+            }
+            if (cumulative != 0) {
+                key ^= cumulative;
+                key *= 0x100000001b3ULL;
+            }
+        }
+        return {{pos, key}};
+    }
     std::vector<ablate::TurnMedia> media;
     if (!prompt.vision_items.empty()) {
         for (const qwen3_5::detail::VisionTokenRange& r : qwen3_5::detail::vision_ranges(prompt)) {
@@ -89,7 +125,7 @@ void ProgramImpl::ablation_plan(BasePlanImpl& base, const qwen3_5::PreparedPromp
     if (gate_ == nullptr || options.background || !options.templated_thinking) { return; }
     static_cast<ablate::RequestGate&>(g) =
         ablate::plan_request_gate(gate_turns(prompt), *options.templated_thinking, *gate_, gate_table_);
-    if (g.cut()) { g.cut_prompt = cut_prompt(prompt); }
+    if (g.cut() && !ablation_decode_only()) { g.cut_prompt = cut_prompt(prompt); }
 }
 
 std::shared_ptr<const qwen3_5::PreparedPromptData> ProgramImpl::cut_prompt(const qwen3_5::PreparedPromptData& prompt) const {
@@ -102,10 +138,7 @@ std::shared_ptr<const qwen3_5::PreparedPromptData> ProgramImpl::cut_prompt(const
 const qwen3_5::PreparedPromptData& ProgramImpl::keyed_prompt(const BasePlanImpl& base, ResumeStateImpl* resume) {
     const AblationGate& g = resume != nullptr && resume->ablation.state != AblationGate::State::Off ? resume->ablation
                                                                                                       : base.ablation;
-    if (g.cut()) {
-        if (g.cut_prompt == nullptr) { throw std::logic_error("Qwen4: a cut request carries no cut keys"); }
-        return *g.cut_prompt;
-    }
+    if (g.cut() && g.cut_prompt != nullptr) { return *g.cut_prompt; }
     return qwen3_5::PreparedPromptAccess::view(*base.prompt);
 }
 
@@ -114,26 +147,60 @@ std::uint64_t ProgramImpl::ablation_trailing_extra(const qwen3_5::PreparedPrompt
     return cut ? ablate::cut_extra(extra) : extra;
 }
 
-void ProgramImpl::set_lane_cut(std::uint32_t index, bool cut) {
-    if (gate_ == nullptr) { return; }
-    gate_lanes_host_[index] = cut ? 1 : 0;
-    CUDA_CHECK(cudaMemsetAsync(static_cast<std::uint8_t*>(gate_lanes_.p) + index, cut ? 1 : 0, 1, device_.stream));
+void ProgramImpl::set_lane_mode(std::uint32_t index, std::uint8_t mode) {
+    if (gate_lanes_.p == nullptr) { return; }
+    if (gate_lanes_host_[index] == mode) { return; }
+    gate_lanes_host_[index] = mode;
+    CUDA_CHECK(cudaMemsetAsync(static_cast<std::uint8_t*>(gate_lanes_.p) + index, mode, 1, device_.stream));
+}
+
+void ProgramImpl::sync_lane_ablation_decode(Lane& lane, std::uint32_t index) {
+    if (gate_lanes_.p == nullptr) { return; }
+    const bool cut = gate_ == nullptr ? static_cast<bool>(parameters_.ablate) : lane.ablation.cut();
+    if (!cut) {
+        set_lane_mode(index, 0U);
+        return;
+    }
+    if (ablation_has_thinking() && options_.think_open_token >= 0 && options_.think_close_token >= 0) {
+        if (lane.ablation_thinking_pos > lane.history.size()) {
+            lane.ablation_thinking_pos = 0;
+            lane.ablation_thinking     = false;
+        }
+        for (std::size_t i = lane.ablation_thinking_pos; i < lane.history.size(); ++i) {
+            const TokenId tok = lane.history[i];
+            if (tok == options_.think_open_token) {
+                lane.ablation_thinking = true;
+            } else if (tok == options_.think_close_token) {
+                lane.ablation_thinking = false;
+            }
+        }
+        lane.ablation_thinking_pos = lane.history.size();
+        set_lane_mode(index, lane.ablation_thinking ? 2U : 1U);
+        return;
+    }
+    set_lane_mode(index, 1U);
 }
 
 void ProgramImpl::ablation_bind(Lane& lane, std::uint32_t index, const BasePlanImpl& base, const ResumeStateImpl* resume) {
     lane.ablation_base.reset();
     lane.ablation = resume != nullptr && resume->ablation.state != AblationGate::State::Off ? resume->ablation
                                                                                            : base.ablation;
-    lane.ablation.recut_below = 0; // a resume's rebuild is no cut pass's recomputation
-    if (gate_ == nullptr) { return; }
-    auto plan      = std::make_shared<BasePlanImpl>(base);
-    plan->ablation = lane.ablation;
-    lane.ablation_base = std::move(plan);
-    set_lane_cut(index, lane.ablation.cut());
+    lane.ablation.recut_below  = 0; // a resume's rebuild is no cut pass's recomputation
+    lane.ablation_thinking     = false;
+    lane.ablation_thinking_pos = 0;
+    if (gate_ != nullptr) {
+        auto plan          = std::make_shared<BasePlanImpl>(base);
+        plan->ablation     = lane.ablation;
+        lane.ablation_base = std::move(plan);
+    }
+    if (gate_lanes_.p == nullptr) { return; }
+    const bool prefill_cut =
+        (gate_ == nullptr ? static_cast<bool>(parameters_.ablate) : lane.ablation.cut()) && !ablation_decode_only();
+    set_lane_mode(index, prefill_cut ? 1U : 0U);
 }
 
 bool ProgramImpl::ablation_source_allowed(const AblationGate& g, std::uint32_t frontier) noexcept {
-    if (g.cut() && frontier < pc::kBlockTokens) { return false; }
+    if (g.cut() && g.cut_prompt != nullptr && frontier < pc::kBlockTokens) { return false; }
     const std::optional<std::uint32_t> limit = g.limit();
     return !limit || frontier <= *limit;
 }
@@ -227,13 +294,13 @@ bool ProgramImpl::ablation_read(Lane& lane, std::size_t n) {
         for (std::size_t i = 0; i < gate_->layers.size(); ++i) {
             std::memcpy(rows.data() + i * H, all + (c * L + gate_->layers[i]) * H, 2 * H);
         }
-        const double score = ablate::gate_score(*gate_, rows.data(), static_cast<std::uint32_t>(H));
+        const double score = ablate::gate_score(*gate_, rows.data(), static_cast<std::uint32_t>(H), g.thinking);
         if (!ablate::record_gate_score(g, score, *gate_, gate_table_)) {
             diagnostic("--dynamic-ablation read a non-finite gate score; the turn counts as below the threshold",
                        DiagnosticLevel::Warning);
         }
     }
-    return g.cut();
+    return g.cut() && !ablation_decode_only();
 }
 
 std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
@@ -252,7 +319,7 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
     const std::uint32_t told   = lane.counted_tokens;
     const std::uint32_t reused = lane.begin.reused_prompt_tokens;
     lane.ablation.stock_tokens = lane.state_tokens - std::min(lane.state_tokens, reused);
-    set_lane_cut(index, true);
+    set_lane_mode(index, 1U);
     // The cut pass starts as a binding would: its MTP cells, ring and state come from its source.
     lane.state_tokens    = 0;
     lane.mtp_cells       = 0;

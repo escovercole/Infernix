@@ -295,7 +295,9 @@ struct RequestControl {
     ablate::RequestGate ablation;
     // A probe cut its stock prompt pass: the Engine pauses the lane (PrefillProgress::ablation_restart), and its pause
     // publishes nothing (the aborted pass moved the lane's state past its cursor).
-    bool ablation_restart = false;
+    bool ablation_restart             = false;
+    bool ablation_thinking            = false; // true while lane is inside <think>...</think>
+    std::size_t ablation_thinking_pos = 0;     // scanned prefix of sequence.ledger for thinking state
 
     struct Prefill {
         PreparedPromptData prompt;
@@ -845,6 +847,8 @@ public:
     // on the stock model, its lanes' bytes 0).
     const ablate::Gate* gate_ = nullptr;
     ablate::TurnTokens gate_tokens_{.open = -1, .user = -1, .end = -1, .tool = -1};
+    TokenId think_open_token_  = -1;
+    TokenId think_close_token_ = -1;
     ablate::GateTable gate_table_;
     std::optional<Tensor> gate_probe_;
     std::optional<Tensor> gate_untrimmed_;
@@ -897,8 +901,16 @@ public:
             }
         } catch (...) {}
     }
-    // Writes the bound sequence's cut byte into its KV table row's entry of io.ablate_lane_on (a no-op without).
-    void write_ablation_lane(const SequenceState& state, bool cut);
+    // Writes the bound sequence's mode byte (0=stock, 1=answer, 2=thinking) into its KV table row's entry of
+    // io.ablate_lane_on (a no-op without).
+    void write_ablation_lane(const SequenceState& state, std::uint8_t mode);
+    void sync_ablation_lane_decode(const SequenceState& state, RequestControl& request);
+    [[nodiscard]] bool ablation_has_thinking() const noexcept {
+        return parameters.ablate && parameters.ablate->has_thinking;
+    }
+    [[nodiscard]] bool ablation_decode_only() const noexcept {
+        return parameters.ablate && parameters.ablate->decode_only;
+    }
     // The cut call of an eager prompt pass of `lane` (AblateCutCall::None or All by its request's gate).
     [[nodiscard]] execution::AblateCutCall prompt_cut_call(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::optional<AblationGateDecision> ablation_decision(const RequestControl& request) const;

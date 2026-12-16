@@ -324,7 +324,7 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (w.dflash2) { dflash2 = dflash2_operands(model, *w.dflash2, *model.config().dflash2); }
     if (w.vision) { vision = vision_operands(model, *w.vision); }
     lora   = prepare_lora(model.lora(), c, model.options().lossless);
-    ablate = prepare_ablate(model.ablate(), c.num_hidden_layers, c.hidden_size, ablate_visits(c), true);
+    ablate = prepare_ablate(model.ablate(), c.num_hidden_layers, c.hidden_size, ablate_visits(c), true, true);
 }
 
 std::vector<AblateVisit> ablate_visits(const TextConfig& c) {

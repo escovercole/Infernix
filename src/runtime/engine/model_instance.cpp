@@ -1881,12 +1881,19 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         };
         const TokenId open = one("<|im_start|>"), user = one("user"), end = one("<|im_end|>");
         const TokenId tool = one("<tool_response>");
+        const TokenId think_open = one("<think>"), think_close = one("</think>");
         instance->program->set_diagnostics(options.diagnostic_observer);
         if (open >= 0 && user >= 0 && end >= 0 && tool >= 0) {
             instance->program->set_turn_tokens(open, user, end, tool);
         } else if (options.dynamic_ablation) {
             throw std::invalid_argument("--dynamic-ablation on: the tokenizer does not hold the Qwen chat template's "
                                         "<|im_start|>, user, <|im_end|> and <tool_response> as one token each");
+        }
+        if (think_open >= 0 && think_close >= 0) {
+            instance->program->set_thinking_tokens(think_open, think_close);
+        } else if (const auto* ablate_t = instance->model->ablate();
+                   ablate_t != nullptr && ablate_t->sidecar.has_thinking) {
+            throw std::invalid_argument("--ablate: thinking-channel sidecar requires <think> and </think> tokens");
         }
         // The Program's start refused a sidecar without a gate (planning/startup.cpp).
         const auto* ablate = instance->model->ablate();

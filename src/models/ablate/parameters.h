@@ -59,10 +59,12 @@ struct AblateParameters {
 
 // The device direction and cuts of `binding` (nullopt without one), checked against the model's geometry. `visits` is
 // the forward's visit order for a model that runs some layers more than once (empty: one visit a layer, in order).
-// `allow_extended`: whether the model implements relu/post-layer/decode-only/thinking/conjunction sidecars (Inkling 2).
+// `allow_extended`: whether the model implements relu/decode-only/thinking/conjunction sidecars.
+// `allow_post_layer`: whether the model implements CutSite::PostLayer (Inkling 2).
 [[nodiscard]] std::optional<AblateParameters> prepare_ablate(const AblateSidecarBinding* binding, std::uint32_t layers,
                                                              std::uint32_t hidden_size,
                                                              std::span<const AblateVisit> visits = {},
-                                                             bool allow_extended = false);
+                                                             bool allow_extended = false,
+                                                             bool allow_post_layer = false);
 
 } // namespace infernix::models

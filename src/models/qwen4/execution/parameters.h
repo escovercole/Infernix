@@ -266,8 +266,8 @@ public:
     [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane) const noexcept {
         return ablate ? ablate->cut(layer, lane) : ops::DirectionCut{};
     }
-    // The device bytes beside the weights' arena the sidecar's direction takes (MemorySummary::adapter_bytes).
-    [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
+    // The device bytes beside the weights' arena the sidecar's direction(s) take (MemorySummary::adapter_bytes).
+    [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->device_bytes() : 0; }
     // The device bytes beside the weights' arena a --lora adapter's factors take (LoraBinding::device_bytes).
     [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_storage_.bytes; }
 

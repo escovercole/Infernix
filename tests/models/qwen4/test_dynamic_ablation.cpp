@@ -332,6 +332,24 @@ void conjunction_gate() {
 
     rows[H + 3] = 0x7FC0; // NaN on layer 1
     check(!std::isfinite(ab::gate_score(g, rows.data(), H, false)), "conjunction propagates NaN on any layer");
+
+    // RequestGate with Conjunction must use gate.triggered (strict > 0) and distinct GateTable keys for off vs on.
+    const std::vector<ab::GateTurn> turns{{.position = 10, .key = 42}};
+    ab::GateTable rg_table;
+    ab::RequestGate g_on = ab::plan_request_gate(turns, true, g, rg_table);
+    check(g_on.undecided(), "conjunction thinking=true starts undecided");
+    check(ab::record_gate_score(g_on, on_score, g, rg_table) && g_on.state == ab::RequestGate::State::Stock,
+          "conjunction margin 0.0 stays stock (strict > 0)");
+    // Same prompt with thinking=false must NOT reuse thinking=true's cached 0.0 margin.
+    ab::RequestGate g_off = ab::plan_request_gate(turns, false, g, rg_table);
+    check(g_off.undecided(), "conjunction off/on use distinct GateTable keys");
+    check(ab::record_gate_score(g_off, off_score, g, rg_table) && g_off.cut(),
+          "conjunction positive margin cuts");
+    // Re-planning both forms hits their respective cached decisions.
+    check(ab::plan_request_gate(turns, true, g, rg_table).state == ab::RequestGate::State::Stock,
+          "cached conjunction thinking=true stays stock");
+    check(ab::plan_request_gate(turns, false, g, rg_table).cut(),
+          "cached conjunction thinking=false stays cut");
 }
 
 } // namespace

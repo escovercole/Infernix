@@ -154,12 +154,16 @@ void ProgramImpl::commit_generated_splits(
     if (!already_appended && !awaits_append) {
         throw std::logic_error("generated ledger splits are not at their base or committed extent");
     }
-    if (already_appended && !prefix_execution_split_after) { return; }
+    if (already_appended && !prefix_execution_split_after) {
+        if (sequence.lane < max_concurrency) { sync_ablation_lane_decode(sequence, requests[sequence.lane]); }
+        return;
+    }
     sequence.ledger_splits.truncate(base_ledger_frontier);
     sequence.ledger_splits.append_generated(accepted_tokens.size(), prefix_execution_split_after);
     if (sequence.ledger_splits.size() != sequence.ledger.size()) {
         throw std::logic_error("committed generated ledger splits changed the ledger shape");
     }
+    if (sequence.lane < max_concurrency) { sync_ablation_lane_decode(sequence, requests[sequence.lane]); }
 }
 
 runtime::ExecutionTiming ProgramImpl::append_forced_tokens(

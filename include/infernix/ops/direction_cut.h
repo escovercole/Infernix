@@ -9,20 +9,38 @@
 
 namespace infernix::ops {
 
-// One lane's cut (--ablate, docs/ablate.md): a unit direction and its strength at one layer. Inactive (no direction,
-// or alpha 0) means no cut: the calls below are then the plain inject's.
+enum class CutMode : std::uint8_t { TwoSided = 0, Relu = 1 };
+
+// One lane's cut (--ablate, docs/ablate.md): a unit direction and its strength at one layer, with optional one-sided
+// ReLU clamping and a second thinking-channel direction (selected when a lane's mode byte is 2). Inactive (no active
+// answer or thinking direction) means no cut: the calls below are then the plain inject's.
 struct DirectionCut {
     const float* direction = nullptr; // FP32 [H] on the device, unit length
     float alpha            = 0.0F;
-    // --dynamic-ablation's lane switch (null: every column is cut). With it, column t belongs to sequence t / width of
-    // the call, whose state slot is slots[t / width] (I32, device), and is cut only when lane_on[slot] (U8, one byte a
-    // lane, device) is non-zero; a column whose byte is 0 gets the plain inject's bits. Both are read after the kernel's
-    // programmatic wait, so a CUDA Graph replays them as the stream last wrote them.
+    float floor            = 0.0F; // ReLU threshold when mode == CutMode::Relu
+    CutMode mode           = CutMode::TwoSided;
+
+    // Optional thinking-channel clamp active when a column's lane mode byte is 2:
+    // - thinking_both == false: replaces `direction` with `thinking_direction`
+    // - thinking_both == true: applies `direction` then `thinking_direction` sequentially as two independent clamps
+    const float* thinking_direction = nullptr; // FP32 [H] on the device, unit length
+    float thinking_alpha            = 0.0F;
+    float thinking_floor            = 0.0F;
+    bool thinking_both              = false;
+
+    // --dynamic-ablation / thinking-phase lane switch (null: every column runs mode 1). With it, column t belongs to
+    // sequence t / width of the call, whose state slot is slots[t / width] (I32, device), and reads lane_on[slot]
+    // (U8, one byte a lane, device): 0 = stock (plain inject's bits), 1 = answer cut (`direction`), 2 = thinking cut.
+    // Both are read after the kernel's programmatic wait, so a CUDA Graph replays them as the stream last wrote them.
     const std::uint8_t* lane_on = nullptr;
     const std::int32_t* slots   = nullptr;
     std::int32_t width          = 1;
 
-    [[nodiscard]] bool active() const noexcept { return direction != nullptr && alpha != 0.0F; }
+    [[nodiscard]] bool answer_active() const noexcept { return direction != nullptr && alpha != 0.0F; }
+    [[nodiscard]] bool thinking_active() const noexcept {
+        return thinking_direction != nullptr && thinking_alpha != 0.0F;
+    }
+    [[nodiscard]] bool active() const noexcept { return answer_active() || thinking_active(); }
 };
 
 /**

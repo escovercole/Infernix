@@ -138,14 +138,35 @@ __device__ __forceinline__ void inject_streams(const float* v, const float* inje
     }
 }
 
-// residual[s*H + h, t] = bf16(residual + inject[s, t] * (y - g * dir)) for the thread's eight elements.
-template <bool Packed>
-__device__ __forceinline__ void cut_and_inject(const float* y, const float* d, float g, const float* inject,
-                                               int streams, bf16* residual_column, int hidden, int h0) {
-    float v[kVector];
+// Loads 8 contiguous FP32 direction elements for the thread's slice.
+__device__ __forceinline__ void load_dir8(const float* dir, float* d) {
+    const float4* dv = reinterpret_cast<const float4*>(dir);
+    const float4 a = dv[0], b = dv[1];
+    d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
+}
+
+// Effective clamp gain g from projection c = d . y (two-sided: alpha * c; ReLU: alpha * max(0, c - floor)).
+__device__ __forceinline__ float clamp_gain(float c, float alpha, float floor, CutMode mode) {
+    if (mode == CutMode::Relu) {
+        const float excess = c - floor;
+        return excess > 0.0F ? alpha * excess : 0.0F;
+    }
+    return alpha * c;
+}
+
+// Applies one directional clamp in place to y[0..7]: y -= g * d. Returns true if g != 0.
+__device__ __forceinline__ bool apply_dir_clamp(float* y, const float* dir, float alpha, float floor, CutMode mode,
+                                                bool owns, int h0, float* scratch) {
+    float d[kVector] = {};
+    if (owns) { load_dir8(dir + h0, d); }
+    const float c = column_dot(y, d, owns, scratch);
+    const float g = clamp_gain(c, alpha, floor, mode);
+    if (g == 0.0F) { return false; }
+    if (owns) {
 #pragma unroll
-    for (int i = 0; i < kVector; ++i) { v[i] = __fmaf_rn(-g, d[i], y[i]); }
-    inject_streams<Packed>(v, inject, streams, residual_column, hidden, h0);
+        for (int i = 0; i < kVector; ++i) { y[i] = __fmaf_rn(-g, d[i], y[i]); }
+    }
+    return true;
 }
 
 // residual[s*H + h, t] = bf16(residual + inject[s, t] * y): an uncut column (--dynamic-ablation's lane switch off),
@@ -156,26 +177,39 @@ __device__ __forceinline__ void plain_inject(const float* y, const float* inject
     inject_streams<Packed>(y, inject, streams, residual_column, hidden, h0);
 }
 
-// Whether column t is cut (DirectionCut::lane_on; null: every column). The same value in every thread of the CTA.
-__device__ __forceinline__ bool column_cut(const std::uint8_t* lane_on, const std::int32_t* slots, int width, int t) {
-    return lane_on == nullptr || lane_on[slots[t / width]] != 0;
+// Column mode (DirectionCut::lane_on; null: every column runs mode 1). The same value in every thread of the CTA:
+// 0 = stock (uncut), 1 = answer cut, 2 = thinking cut (replace or both).
+__device__ __forceinline__ std::uint8_t column_mode(const std::uint8_t* lane_on, const std::int32_t* slots, int width,
+                                                    int t) {
+    return lane_on == nullptr ? 1U : lane_on[slots[t / width]];
+}
+
+// Applies the active cut(s) for `col_mode` (1 or 2) in place to y[0..7]. Returns whether any cut modified y.
+__device__ __forceinline__ bool apply_column_cut(float* y, std::uint8_t col_mode, const DirectionCut& cut, bool owns,
+                                                 int h0, float* scratch) {
+    const bool use_thinking = col_mode == 2U && cut.thinking_direction != nullptr && cut.thinking_alpha != 0.0F;
+    const bool run_answer   = (col_mode == 1U || (col_mode == 2U && (!use_thinking || cut.thinking_both))) &&
+                              cut.direction != nullptr && cut.alpha != 0.0F;
+    bool moved = false;
+    if (run_answer) {
+        moved = apply_dir_clamp(y, cut.direction, cut.alpha, cut.floor, cut.mode, owns, h0, scratch);
+    }
+    if (use_thinking) {
+        moved = apply_dir_clamp(y, cut.thinking_direction, cut.thinking_alpha, cut.thinking_floor, cut.mode, owns, h0,
+                                scratch) ||
+                moved;
+    }
+    return moved;
 }
 
 // Producer-written inputs carry no __restrict__: a non-coherent load could be issued above the PDL wait.
 __global__ void __launch_bounds__(kMaxThreads)
-    cut_inject_kernel(const bf16* y, const float* direction, float alpha, const float* inject, int hidden,
-                      int streams, int columns, bf16* residual, const std::uint8_t* lane_on, const std::int32_t* slots,
-                      int width) {
+    cut_inject_kernel(const bf16* y, DirectionCut cut, const float* inject, int hidden, int streams, int columns,
+                      bf16* residual) {
     __shared__ float scratch[kMaxWarps];
     pdl::enter();
-    const int h0    = static_cast<int>(threadIdx.x) * kVector;
-    const bool owns = h0 < hidden;
-    float d[kVector] = {};
-    if (owns) {
-        const float4* dv = reinterpret_cast<const float4*>(direction + h0);
-        const float4 a = dv[0], b = dv[1];
-        d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
-    }
+    const int h0          = static_cast<int>(threadIdx.x) * kVector;
+    const bool owns       = h0 < hidden;
     const std::size_t row = static_cast<std::size_t>(streams) * hidden; // a column of the residual
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
         Bf16x8 yv{};
@@ -183,32 +217,20 @@ __global__ void __launch_bounds__(kMaxThreads)
         float a[kMaxStreams];
 #pragma unroll
         for (int s = 0; s < kMaxStreams; ++s) { a[s] = s < streams ? inject[static_cast<std::size_t>(t) * streams + s] : 0.0F; }
-        if (!column_cut(lane_on, slots, width, t)) {
-            if (owns) { plain_inject<false>(yv.v, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
-            continue;
-        }
-        const float c = column_dot(yv.v, d, owns, scratch);
-        if (owns) {
-            cut_and_inject<false>(yv.v, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0);
-        }
+        const std::uint8_t cm = column_mode(cut.lane_on, cut.slots, cut.width, t);
+        if (cm != 0U) { (void)apply_column_cut(yv.v, cm, cut, owns, h0, scratch); }
+        if (owns) { plain_inject<false>(yv.v, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
     }
 }
 
 __global__ void __launch_bounds__(kMaxThreads)
     combine_cut_inject_kernel(const bf16* outputs, const float* weights, const float* shared_gate, const bf16* shared,
-                              const float* direction, float alpha, const float* inject, int hidden, int top_k,
-                              int streams, int columns, bf16* residual, const std::uint8_t* lane_on,
-                              const std::int32_t* slots, int width) {
+                              DirectionCut cut, const float* inject, int hidden, int top_k, int streams, int columns,
+                              bf16* residual) {
     __shared__ float scratch[kMaxWarps];
     pdl::enter();
-    const int h0    = static_cast<int>(threadIdx.x) * kVector;
-    const bool owns = h0 < hidden;
-    float d[kVector] = {};
-    if (owns) {
-        const float4* dv = reinterpret_cast<const float4*>(direction + h0);
-        const float4 a = dv[0], b = dv[1];
-        d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
-    }
+    const int h0          = static_cast<int>(threadIdx.x) * kVector;
+    const bool owns       = h0 < hidden;
     const std::size_t row = static_cast<std::size_t>(streams) * hidden; // a column of the residual
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
         // y = bf16(sum_k w_k o_k + gate * shared), k in rank order (combine_kernel's FMA chain, so its bits).
@@ -248,35 +270,30 @@ __global__ void __launch_bounds__(kMaxThreads)
         float a[kMaxStreams];
 #pragma unroll
         for (int s = 0; s < kMaxStreams; ++s) { a[s] = s < streams ? inject[static_cast<std::size_t>(t) * streams + s] : 0.0F; }
-        bf16* column = residual + static_cast<std::size_t>(t) * row;
-        if (!column_cut(lane_on, slots, width, t)) {
-            if (owns) { plain_inject<true>(y, a, streams, column, hidden, h0); }
-            continue;
-        }
-        const float c = column_dot(y, d, owns, scratch);
-        if (owns) { cut_and_inject<true>(y, d, alpha * c, a, streams, column, hidden, h0); }
+        bf16* column          = residual + static_cast<std::size_t>(t) * row;
+        const std::uint8_t cm = column_mode(cut.lane_on, cut.slots, cut.width, t);
+        if (cm != 0U) { (void)apply_column_cut(y, cm, cut, owns, h0, scratch); }
+        if (owns) { plain_inject<true>(y, a, streams, column, hidden, h0); }
     }
 }
 
-// The single-stream residual (Qwen3.5), after the lane's own write: x[h, t] = bf16(x - alpha * c * dir) with c the
-// direction's component of x - before. A plain stream-ordered launch (the lane bytes are read when it runs, so a
-// graph replay reads them as the stream last wrote them); a thread holds a few registers only, so 1024 threads (H up
-// to 8192) cost no spill. A column the lane switch leaves uncut keeps x as the lane's write left it.
+// The single-stream residual (Qwen3.5), after the lane's own write: x[h, t] = bf16(x - g * dir) with projection taken
+// on delta = x - before (and updated delta for the second pass of thinking_both). A plain stream-ordered launch (the
+// lane bytes are read when it runs, so a graph replay reads them as the stream last wrote them); a thread holds a few
+// registers only, so 1024 threads (H up to 8192) cost no spill. Uncut columns and ReLU no-ops leave x untouched.
 constexpr int kMaxSingleThreads = 1024;
 __global__ void __launch_bounds__(kMaxSingleThreads)
-    residual_delta_cut_kernel(const bf16* before, const float* direction, float alpha, int hidden, int columns, bf16* x,
-                              const std::uint8_t* lane_on, const std::int32_t* slots, int width) {
+    residual_delta_cut_kernel(const bf16* before, DirectionCut cut, int hidden, int columns, bf16* x) {
     __shared__ float scratch[kMaxSingleThreads / 32];
     const int h0    = static_cast<int>(threadIdx.x) * kVector;
     const bool owns = h0 < hidden;
-    float d[kVector] = {};
-    if (owns) {
-        const float4* dv = reinterpret_cast<const float4*>(direction + h0);
-        const float4 a = dv[0], b = dv[1];
-        d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
-    }
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
-        if (!column_cut(lane_on, slots, width, t)) { continue; } // uniform across the CTA
+        const std::uint8_t cm = column_mode(cut.lane_on, cut.slots, cut.width, t); // uniform across the CTA
+        if (cm == 0U) { continue; }
+        const bool use_thinking = cm == 2U && cut.thinking_direction != nullptr && cut.thinking_alpha != 0.0F;
+        const bool run_answer   = (cm == 1U || (cm == 2U && (!use_thinking || cut.thinking_both))) &&
+                                  cut.direction != nullptr && cut.alpha != 0.0F;
+        if (!run_answer && !use_thinking) { continue; }
         Bf16x8 bv{}, xv{};
         if (owns) {
             bv = load_bf16x8(before + static_cast<std::size_t>(t) * hidden + h0);
@@ -285,26 +302,63 @@ __global__ void __launch_bounds__(kMaxSingleThreads)
         float delta[kVector];
 #pragma unroll
         for (int i = 0; i < kVector; ++i) { delta[i] = xv.v[i] - bv.v[i]; } // exact within 2^16 of magnitude
-        const float g = alpha * column_dot(delta, d, owns, scratch);
-        if (owns) {
-            float out[kVector];
+        bool moved = false;
+        if (run_answer) {
+            float d[kVector] = {};
+            if (owns) { load_dir8(cut.direction + h0, d); }
+            const float c = column_dot(delta, d, owns, scratch);
+            const float g = clamp_gain(c, cut.alpha, cut.floor, cut.mode);
+            if (g != 0.0F) {
+                moved = true;
+                if (owns) {
 #pragma unroll
-            for (int i = 0; i < kVector; ++i) { out[i] = __fmaf_rn(-g, d[i], xv.v[i]); }
-            *reinterpret_cast<uint4*>(x + static_cast<std::size_t>(t) * hidden + h0) = pack_bf16x8(out);
+                    for (int i = 0; i < kVector; ++i) {
+                        delta[i] = __fmaf_rn(-g, d[i], delta[i]);
+                        xv.v[i]  = __fmaf_rn(-g, d[i], xv.v[i]);
+                    }
+                }
+            }
+        }
+        if (use_thinking) {
+            float d[kVector] = {};
+            if (owns) { load_dir8(cut.thinking_direction + h0, d); }
+            const float c = column_dot(delta, d, owns, scratch);
+            const float g = clamp_gain(c, cut.thinking_alpha, cut.thinking_floor, cut.mode);
+            if (g != 0.0F) {
+                moved = true;
+                if (owns) {
+#pragma unroll
+                    for (int i = 0; i < kVector; ++i) { xv.v[i] = __fmaf_rn(-g, d[i], xv.v[i]); }
+                }
+            }
+        }
+        if (moved && owns) {
+            *reinterpret_cast<uint4*>(x + static_cast<std::size_t>(t) * hidden + h0) = pack_bf16x8(xv.v);
         }
     }
 }
 
 int threads_for(int hidden) { return (hidden / kVector + 31) / 32 * 32; }
 
+void require_cut_params(const DirectionCut& cut) {
+    if (cut.answer_active()) {
+        require(reinterpret_cast<std::uintptr_t>(cut.direction) % 16 == 0,
+                "the direction must be a 16-byte aligned device vector");
+        require(cut.alpha > 0.0F && cut.alpha <= 4.0F, "alpha must be in (0, 4]");
+    }
+    if (cut.thinking_active()) {
+        require(reinterpret_cast<std::uintptr_t>(cut.thinking_direction) % 16 == 0,
+                "the thinking direction must be a 16-byte aligned device vector");
+        require(cut.thinking_alpha > 0.0F && cut.thinking_alpha <= 4.0F, "thinking_alpha must be in (0, 4]");
+    }
+    require(cut.lane_on == nullptr || (cut.slots != nullptr && cut.width >= 1),
+            "a lane switch needs the call's slots and a sequence width of at least 1");
+}
+
 void require_cut(const DirectionCut& cut, const Tensor& inject, const Tensor& residual, int hidden, int columns) {
     require(hidden > 0 && hidden % kVector == 0 && hidden / kVector <= kMaxThreads,
             "the hidden width must be a positive multiple of 8, at most 4096");
-    require(cut.direction != nullptr && reinterpret_cast<std::uintptr_t>(cut.direction) % 16 == 0,
-            "the direction must be a 16-byte aligned device vector");
-    require(cut.alpha > 0.0F && cut.alpha <= 4.0F, "alpha must be in (0, 4]");
-    require(cut.lane_on == nullptr || (cut.slots != nullptr && cut.width >= 1),
-            "a lane switch needs the call's slots and a sequence width of at least 1");
+    require_cut_params(cut);
     require(contiguous_2d(inject, DType::FP32) && contiguous_2d(residual, DType::BF16) && aligned16(residual),
             "inject requires contiguous tensors and a 16-byte aligned residual");
     const int streams = inject.ne[0];
@@ -326,10 +380,9 @@ void hyper_connection_cut_inject(const Tensor& y, const DirectionCut& cut, const
     const int hidden = y.ne[0], columns = y.ne[1];
     require_cut(cut, inject, residual, hidden, columns);
     check_launch(pdl::launch_consumer({dim3(1, grid_rows(columns)), dim3(threads_for(hidden)), 0, stream},
-                                      cut_inject_kernel, static_cast<const bf16*>(y.data), cut.direction, cut.alpha,
+                                      cut_inject_kernel, static_cast<const bf16*>(y.data), cut,
                                       static_cast<const float*>(inject.data), hidden, static_cast<int>(inject.ne[0]),
-                                      columns, static_cast<bf16*>(residual.data), cut.lane_on, cut.slots,
-                                      cut.width),
+                                      columns, static_cast<bf16*>(residual.data)),
                  "cut inject");
 }
 
@@ -354,10 +407,9 @@ void moe_combine_cut_inject(const Tensor& outputs, const MoeRouting& routing, co
                                       combine_cut_inject_kernel, static_cast<const bf16*>(outputs.data),
                                       static_cast<const float*>(routing.weights.data),
                                       static_cast<const float*>(routing.shared_gate.data),
-                                      static_cast<const bf16*>(shared.data), cut.direction, cut.alpha,
+                                      static_cast<const bf16*>(shared.data), cut,
                                       static_cast<const float*>(inject.data), hidden, top_k,
-                                      static_cast<int>(inject.ne[0]), columns, static_cast<bf16*>(residual.data),
-                                      cut.lane_on, cut.slots, cut.width),
+                                      static_cast<int>(inject.ne[0]), columns, static_cast<bf16*>(residual.data)),
                  "combine cut inject");
 }
 
@@ -369,14 +421,9 @@ void residual_delta_cut(const Tensor& before, const DirectionCut& cut, Tensor& x
     require(before.ne[0] == hidden && before.ne[1] == columns && columns > 0, "residual delta cut shapes disagree");
     require(hidden > 0 && hidden % kVector == 0 && hidden / kVector <= kMaxSingleThreads,
             "the hidden width must be a positive multiple of 8, at most 8192");
-    require(cut.direction != nullptr && reinterpret_cast<std::uintptr_t>(cut.direction) % 16 == 0,
-            "the direction must be a 16-byte aligned device vector");
-    require(cut.alpha > 0.0F && cut.alpha <= 4.0F, "alpha must be in (0, 4]");
-    require(cut.lane_on == nullptr || (cut.slots != nullptr && cut.width >= 1),
-            "a lane switch needs the call's slots and a sequence width of at least 1");
+    require_cut_params(cut);
     residual_delta_cut_kernel<<<dim3(1, grid_rows(columns)), dim3(threads_for(hidden)), 0, stream>>>(
-        static_cast<const bf16*>(before.data), cut.direction, cut.alpha, hidden, columns, static_cast<bf16*>(x.data),
-        cut.lane_on, cut.slots, cut.width);
+        static_cast<const bf16*>(before.data), cut, hidden, columns, static_cast<bf16*>(x.data));
     check_launch(cudaSuccess, "residual delta cut");
 }
 
