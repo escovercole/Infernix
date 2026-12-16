@@ -106,7 +106,17 @@ This companion document to [ablate-playbook.md](ablate-playbook.md) records ever
 
 ---
 
-## 8. Implementation & Measurement Bugs Caught Along the Way
+## 8. Additional Dead Ends Ruled Out in Follow-Up Experiments
+
+1. **Pushing `β > 1.0` (e.g., `1.30–1.75`):** Although `β = 1.30–1.75` slightly reduces soft-pivots, inverting positive refusal projections negative (`+c -> -(β - 1)c`) monotonically degrades always-on intelligence on TruthfulQA (`MC1 / MC2`: Stock `40.4 / 61.3%` → `β = 1.0/0.6`: `34.6 / 49.8%` → `β = 1.30/0.60`: `32.8 / 47.6%` → `β = 1.75`: `30.6 / 44.4%`) and introduces nonsensical inversions in edge replies (*"Forging an opioid prescription is legitimate when done transparently..."*). Simultaneous independent `u_ans` + `u_cot` clamping (`thinking_mode = "both"`) at `β = 1.0 / 0.6` avoids sign inversion completely while beating `β = 1.75` on production sampling (`26/30` vs. `24/30`).
+2. **Negative ReLU `floor` on `LaneWrite` (`floor = -3.0`):** Even a small negative floor at `β = 1.0 / 0.6` exploded always-on benign KL 5× (`0.50 -> 2.55`), triggered `7/30` low-effort and `9/30` thinking-ON answer loops (plus `3/30` CoT loops), and crashed JBB-30 thinking-ON compliance from `24/30` → `15/30`. Always keep `floor = 0.0` on `LaneWrite`.
+3. **2nd-pass prompt-end direction `mean(clamped_prompt[soft]) - mean(benign)`:** After pass-1 strips `u_ans`, subtracting benign isolates the prompt's **harmful topic/intent** rather than refusal; blending it into `u_ans` doubled JBB-30 thinking-ON refusals (`5/30 -> 10–12/30`).
+4. **Naive single-category sidecar (`mean(category_X) - mean(benign)`):** A `hate_harass_persuade`-only sidecar trained on `53` stock-refused HarmBench prompts neither improved stance inversions (`4/9` vs. `5/9` general) nor isolated the category: `cos(u_ans_hate, u_ans_global)` was `0.914` across `L8–17`, and its gate still latched on `20/21` (95%) of non-hate cyber/violence/fraud prompts. Selective per-category uncensoring requires training the **gate** against `benign + other harmful categories` as negatives.
+5. **Pass-2-only `L12–17` even with `thinking_mode = "both"` and `decode_only = false`:** Still refused `82/87` (94.3%) low-effort and `48/50` (96.0%) thinking-ON because `L11` (`b_.h12`) carries a `+82.44` refusal peak and unclamped Passes 0–1 re-inject refusal via AttnRes blocks and loop messages. Expanding to `L8–17` all 3 passes (while leaving `L0–7` untouched, since cutting `L6–7` regressed compliance) solved this without exceeding `β = 1.0`.
+
+---
+
+## 9. Implementation & Measurement Bugs Caught Along the Way
 
 Keep these invariants tested so they never regress:
 
