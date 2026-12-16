@@ -24,20 +24,22 @@ struct AblateVisit {
 // two cuts, as a LoRA adapter's factors are a Qwen3.5 Parameters' (qwen3_5::execution::prepare_lora). The Parameters of
 // a Model loaded without --ablate hold none.
 struct AblateParameters {
-    using Lane      = artifact::AblateSidecar::Lane;
-    using ClampMode = artifact::AblateSidecar::ClampMode;
-    using CutSite   = artifact::AblateSidecar::CutSite;
+    using Lane         = artifact::AblateSidecar::Lane;
+    using ClampMode    = artifact::AblateSidecar::ClampMode;
+    using CutSite      = artifact::AblateSidecar::CutSite;
+    using ThinkingMode = artifact::AblateSidecar::ThinkingMode;
 
     DeviceBuffer direction;                              // FP32 [rows, H]: one shared row, or one per layer
     DeviceBuffer thinking_direction;                     // optional FP32 [rows, H] for thinking-channel clamp (u_cot)
     std::vector<std::array<ops::DirectionCut, 2>> cuts;  // [visit][Lane]: inactive where the lane is uncut
     std::vector<ops::DirectionCut> thinking_cuts;        // [visit]: inactive where the thinking channel is uncut
-    ClampMode clamp      = ClampMode::TwoSided;
-    CutSite site         = CutSite::LaneWrite;
-    bool decode_only     = false;
-    bool has_thinking    = false;
-    float floor          = 0.0F;
-    float thinking_floor = 0.0F;
+    ClampMode clamp            = ClampMode::TwoSided;
+    CutSite site               = CutSite::LaneWrite;
+    ThinkingMode thinking_mode = ThinkingMode::Replace;
+    bool decode_only           = false;
+    bool has_thinking          = false;
+    float floor                = 0.0F;
+    float thinking_floor       = 0.0F;
 
     // A visit's cut (on a model without a loop, the visit is the layer).
     [[nodiscard]] ops::DirectionCut cut(std::uint32_t visit, Lane lane) const noexcept {

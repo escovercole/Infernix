@@ -43,6 +43,7 @@ std::optional<AblateParameters> prepare_ablate(const AblateSidecarBinding* bindi
     AblateParameters out;
     out.clamp          = sidecar.clamp;
     out.site           = sidecar.site;
+    out.thinking_mode  = sidecar.thinking_mode;
     out.decode_only    = sidecar.decode_only;
     out.has_thinking   = sidecar.has_thinking;
     out.floor          = sidecar.floor;

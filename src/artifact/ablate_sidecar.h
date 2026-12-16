@@ -52,6 +52,9 @@ public:
     enum class ClampMode : std::uint8_t { TwoSided = 0, Relu = 1 };
     // Where the cut acts: on the pre-add lane writes (attn/mlp) or on the post-layer residual h = bf16(cand + m).
     enum class CutSite : std::uint8_t { LaneWrite = 0, PostLayer = 1 };
+    // How the thinking-channel direction (u_cot) combines with u_ans inside <|content_thinking|>:
+    // Replace uses u_cot alone; Both applies u_ans and u_cot as two independent sequential clamps.
+    enum class ThinkingMode : std::uint8_t { Replace = 0, Both = 1 };
     // How the refusal gate decides: weighted sum across layers vs per-layer conjunction (min_i(dot_i - t_i) > 0).
     enum class GateRule : std::uint8_t { WeightedSum = 0, Conjunction = 1 };
     // Which prompt positions the gate probes: every user turn end, or strictly the final prompt token.
@@ -66,6 +69,7 @@ public:
     float floor               = 0.0F;  // ReLU floor for answer/default direction
     bool has_thinking         = false; // optional thinking-channel direction (u_cot) for two-phase split-span clamp
     bool per_layer_thinking_direction = false;
+    ThinkingMode thinking_mode = ThinkingMode::Replace;
     float thinking_floor      = 0.0F;  // ReLU floor for thinking direction
     std::string generation;  // provenance, flattened to one line for the startup log
     std::string artifact_id; // the artifact the direction was fitted on; empty when the sidecar names none

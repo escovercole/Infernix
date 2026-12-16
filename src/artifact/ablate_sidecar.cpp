@@ -26,13 +26,13 @@ constexpr double kMinNorm          = 0.5; // a direction this far from unit is a
 
 constexpr std::array<std::string_view, 2> kMetadataKeys{"format", "config"};
 constexpr std::array<std::string_view, 3> kTensors{"direction", "direction_thinking", "gate"};
-constexpr std::array<std::string_view, 13> kKeys{"alpha_per_layer",          "alpha_attn_per_layer",
+constexpr std::array<std::string_view, 14> kKeys{"alpha_per_layer",          "alpha_attn_per_layer",
                                                  "alpha_mlp_per_layer",      "alpha_residual_per_layer",
                                                  "alpha_thinking_per_layer", "clamp",
                                                  "floor",                    "thinking_floor",
-                                                 "decode_only",              "generation",
-                                                 "artifact_id",              "gate",
-                                                 "gate_fit"};
+                                                 "thinking_mode",            "decode_only",
+                                                 "generation",               "artifact_id",
+                                                 "gate",                     "gate_fit"};
 constexpr std::array<std::string_view, 7> kGateKeys{"layers",           "weights",     "thresholds", "layer_thresholds",
                                                     "rule",             "scope",       "calibration"};
 constexpr double kGateUnitTolerance = 1.0e-5; // the gate's rows are used as stored: each must already be unit length
@@ -394,6 +394,18 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
             fail("thinking_floor must be a finite number");
         }
         sidecar.thinking_floor = static_cast<float>(cfg.at("thinking_floor").get<double>());
+    }
+    if (cfg.contains("thinking_mode")) {
+        if (!has_thinking_tensor) { fail("thinking_mode requires direction_thinking and alpha_thinking_per_layer"); }
+        if (!cfg.at("thinking_mode").is_string()) { fail("thinking_mode must be \"replace\" or \"both\""); }
+        const std::string& mode = cfg.at("thinking_mode").get_ref<const std::string&>();
+        if (mode == "replace") {
+            sidecar.thinking_mode = ThinkingMode::Replace;
+        } else if (mode == "both") {
+            sidecar.thinking_mode = ThinkingMode::Both;
+        } else {
+            fail("thinking_mode must be \"replace\" or \"both\", not '" + mode + "'");
+        }
     }
     if (has_thinking_tensor) {
         sidecar.has_thinking = true;

@@ -155,7 +155,8 @@ enum class CutSite : std::uint8_t {
 //
 // Per-column/per-lane gating:
 // - If `col_mode` is non-null ([T] device bytes, read after the dependency wait): 0 = stock (skip cut), 1 = answer/default
-//   (`direction`, `alpha`, `floor`), 2 = thinking (`thinking_direction`, `thinking_alpha`, `thinking_floor`).
+//   (`direction`, `alpha`, `floor`), 2 = thinking (`thinking_direction`, `thinking_alpha`, `thinking_floor`; when
+//   `thinking_both` is true, applies `direction` and then `thinking_direction` sequentially as two independent clamps).
 // - Otherwise `lane_on` ([max lanes] device bytes, null: every column cut) selects answer/default on active lanes.
 struct ResidualCut {
     const float* direction          = nullptr; // FP32 [H], unit length, 16-byte aligned (may be null if only thinking active)
@@ -168,6 +169,7 @@ struct ResidualCut {
     float thinking_floor            = 0.0F;    // ReLU floor for thinking
     CutMode mode                    = CutMode::TwoSided;
     CutSite site                    = CutSite::LaneWrite;
+    bool thinking_both              = false;   // col_mode == 2: apply u_ans and u_cot independently instead of replacing
     [[nodiscard]] bool active() const noexcept {
         return (direction != nullptr && alpha != 0.0F) ||
                (thinking_direction != nullptr && thinking_alpha != 0.0F);

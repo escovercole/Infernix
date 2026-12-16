@@ -138,6 +138,7 @@ struct Parameters {
             out.thinking_direction       = tcut.direction;
             out.thinking_alpha           = tcut.alpha;
             out.thinking_floor           = ablate->thinking_floor;
+            out.thinking_both            = ablate->thinking_mode == AblateParameters::ThinkingMode::Both;
         }
         return out;
     }

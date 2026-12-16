@@ -57,8 +57,9 @@ std::string AblateSidecarBinding::describe() const {
     }
     if (sidecar.decode_only) { line += ", decode-only"; }
     if (sidecar.has_thinking) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), ", thinking %u layers (floor %.6g)", sidecar.thinking_layers_cut(),
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), ", thinking %u layers (%s, floor %.6g)", sidecar.thinking_layers_cut(),
+                      sidecar.thinking_mode == artifact::AblateSidecar::ThinkingMode::Both ? "both" : "replace",
                       static_cast<double>(sidecar.thinking_floor));
         line += buf;
     }

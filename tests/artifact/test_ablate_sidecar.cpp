@@ -494,6 +494,7 @@ int main() {
                   s.alpha_for(3, Lane::Mlp, 0) == 0.6F && s.alpha_for(1, Lane::Attn, 2) == 0.0F,
               "alpha_residual_per_layer populates post-layer residual betas only");
         check(s.has_thinking && s.per_layer_thinking_direction && s.thinking_layers_cut() == 2 &&
+                  s.thinking_mode == AblateSidecar::ThinkingMode::Replace &&
                   s.alpha_thinking_for(1, 2) == 1.0F && s.alpha_thinking_for(3, 0) == 1.0F,
               "direction_thinking and alpha_thinking_per_layer load cleanly");
         check(s.gate.has_value() && s.gate->rule == AblateSidecar::GateRule::Conjunction &&
@@ -511,14 +512,15 @@ int main() {
             R"({"generation":{"source":"test: lanewrite thinking blend"},)"
             R"("alpha_per_layer":{"1":[1.75,1.75,1.75],"3":1.75},)"
             R"("alpha_thinking_per_layer":{"1":[1.75,1.75,1.75],"3":1.75},)"
-            R"("clamp":"relu","floor":0.0,"thinking_floor":0.0,"decode_only":false})";
+            R"("thinking_mode":"both","clamp":"relu","floor":0.0,"thinking_floor":0.0,"decode_only":false})";
         write_sidecar(t.dir, cfg, {direction(kLayers), dir_cot});
         const std::string err = try_load(t.dir, s, kLooped);
         check(err.empty(), "LaneWrite sidecar with direction_thinking loads" + (err.empty() ? "" : "  [got: " + err + "]"));
         check(s.site == AblateSidecar::CutSite::LaneWrite && s.clamp == AblateSidecar::ClampMode::Relu && !s.decode_only,
               "LaneWrite + ReLU + prefill/decode parsed");
-        check(s.has_thinking && s.alpha_thinking_for(1, 0) == 1.75F && s.alpha_thinking_for(3, 0) == 1.75F,
-              "LaneWrite thinking alphas parsed per pass");
+        check(s.has_thinking && s.thinking_mode == AblateSidecar::ThinkingMode::Both &&
+                  s.alpha_thinking_for(1, 0) == 1.75F && s.alpha_thinking_for(3, 0) == 1.75F,
+              "LaneWrite thinking alphas and thinking_mode=both parsed per pass");
     }
     {
         Scratch t("implant-rejects");
@@ -540,6 +542,12 @@ int main() {
                  {"cot-orphan",
                   R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0}})",
                   {direction(1), dir_cot}, "alpha_thinking_per_layer", "orphan direction_thinking tensor is refused"},
+                 {"tmode-no-cot",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"thinking_mode":"both"})",
+                  {direction(1)}, "thinking_mode", "thinking_mode without direction_thinking is refused"},
+                 {"tmode-bad",
+                  R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"alpha_thinking_per_layer":{"1":1.0},"thinking_mode":"add"})",
+                  {direction(1), dir_cot}, "thinking_mode", "unknown thinking_mode is refused"},
                  {"conj-no-lt",
                   R"({"generation":{"source":"t"},"alpha_residual_per_layer":{"1":1.0},"gate":{"rule":"conjunction","layers":[1,2],"thresholds":{"off":1,"on":2},"calibration":"c"}})",
                   {direction(1), gate_rows()}, "layer_thresholds", "conjunction gate without layer_thresholds is refused"},
