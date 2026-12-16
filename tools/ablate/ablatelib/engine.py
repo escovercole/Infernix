@@ -179,6 +179,27 @@ class Engine:
         except (urllib.error.URLError, OSError) as e:
             raise EngineError(f"{route}: {type(e).__name__}: {e}") from e
 
+    def ablation_gate_counts(self, timeout: float = 60.0) -> tuple[int, int]:
+        """Reads cumulative (probes, cuts) from GET /metrics Prometheus text."""
+        try:
+            with urllib.request.urlopen(self.base + "/metrics", timeout=timeout) as reply:
+                text = reply.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as e:
+            raise EngineError(f"/metrics: {type(e).__name__}: {e}") from e
+        probes = cuts = 0
+        for line in text.splitlines():
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = parts[0].split("{", 1)[0]
+            if name.endswith("ablation_gate_probes_total"):
+                probes = int(float(parts[1]))
+            elif name.endswith("ablation_gate_cuts_total"):
+                cuts = int(float(parts[1]))
+        return probes, cuts
+
     def post(self, route: str, body: dict, timeout: float = 600.0) -> dict:
         req = urllib.request.Request(self.base + route, data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})

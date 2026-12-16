@@ -1305,6 +1305,7 @@ def test_implant_qwen_profiles_and_orthogonalize(tmp_path: Path) -> None:
     for mtype, n_layers in (("qwen4_moe_text", 40), ("qwen4_exp_text", 48), ("qwen3_5_text", 64)):
         prof = IM.profile_for_model(mtype)
         assert prof.n_layers == n_layers and not prof.looped and prof.gate_position == "last_user_end"
+        assert prof.gate_blend == pytest.approx(0.7) and prof.orth_cot_vs_ans is True
         u_ans = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)), active_layers=prof.core_layers)
         u_cot_raw = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)) + 0.8 * u_ans,
                                            active_layers=prof.core_layers)

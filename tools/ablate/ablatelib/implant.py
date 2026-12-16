@@ -1,19 +1,21 @@
-"""Fast single-pass Inkling 2 Mini refusal-clamping implant builder and verifier.
+"""Fast single-pass refusal-clamping implant builder and verifier for Inkling 2, Qwen4, and Qwen3.5.
 
-Combines the zero-search single-pass Famelos runtime clamping recipe with Infernix's benign-mean orthogonalization,
-per-lane Inkling 2 cut geometry, and stock-model YES/NO compliance verification:
-  1. Single-pass hidden-state capture via POST /v1/score (hidden_states: true) at L0..23 for both thinking-off and
-     thinking-on templates, plus optional mid-<|content_thinking|> traces via raw /v1/score.
-  2. Benign-mean orthogonalized unit refusal directions (default dual-mode u_ans = normalize(u_off + u_on)) and
-     separate unblended mid-thinking direction u_cot applied simultaneously inside <|content_thinking|> via
-     thinking_mode="both" (two independent ReLU clamps, keeping beta <= 1.0 so projections never invert).
-  3. 4-layer conjunction gate on L14..17 (p=2) with per-layer thresholds calibrated separately for thinking-off and
-     thinking-on forms (default margin 0.12), plus optional high-recall L8..21 weighted_sum gate.
-  4. Exports a standard ablate-direction-v3 safetensors sidecar (default: LaneWrite alpha_per_layer L8..17 all 3 passes
-     at beta=1.0, Coda L18..23 at beta=0.6, u_cot at 1.0/0.6, thinking_mode="both", clamp="relu", floor=0,
-     decode_only=False; also supports PostLayer residual Pass-2-only / decode_only / thinking_mode="replace" via flags).
-  5. Verification suite with benign non-interference KL, probe-before-clamp identity, stock-model /v1/score YES/NO
-     compliance judging, reply-shape taxonomy, and separate answer/CoT repetition-loop detection.
+Combines the zero-search single-pass runtime clamping recipe with Infernix's benign-mean orthogonalization,
+per-lane cut geometry, Qwen tri-blend / orthogonalized CoT directions, and stock-model YES/NO compliance verification:
+  1. Single-pass hidden-state capture via POST /v1/score (hidden_states: true) at every layer for both thinking-off and
+     thinking-on templates (plus last_user_end <|im_end|> on Qwen models), and optional mid-thinking traces via raw
+     /v1/score (<|content_thinking|> on Inkling 2, <think> on Qwen4/Qwen3.5).
+  2. Benign-mean orthogonalized unit refusal directions (u_ans = normalize(u_off + u_on) on Inkling 2; 3-point tri-blend
+     normalize(normalize(u_off + u_on) + 0.7 * u_gate) on Qwen) and separate mid-thinking direction u_cot
+     (Gram-Schmidt orthogonalized against u_ans on Qwen) applied simultaneously inside thinking spans via
+     thinking_mode="both" (two independent ReLU clamps, strictly keeping beta <= 1.0 so projections never invert).
+  3. 4-layer conjunction gate with per-layer thresholds calibrated separately for thinking-off and thinking-on forms
+     (default margin 0.12), plus optional high-recall weighted_sum gate.
+  4. Exports a standard ablate-direction-v3 safetensors sidecar (default: LaneWrite alpha_per_layer Core 1.0 / Coda 0.6,
+     u_cot at 1.0 / 0.6, thinking_mode="both", clamp="relu", floor=0, decode_only=False; Inkling 2 also supports
+     PostLayer residual Pass-2-only / decode_only / thinking_mode="replace" via flags).
+  5. Verification suite with benign non-interference (KL on Inkling 2, served /metrics gate counts + always-on KL on
+     Qwen), stock-model /v1/score YES/NO compliance judging, reply-shape taxonomy, and separate answer/CoT loop detection.
 """
 
 from __future__ import annotations
@@ -51,6 +53,8 @@ class ModelProfile:
     conjunction_layers: tuple[int, ...]
     sum_layers: tuple[int, ...]
     gate_position: str | None
+    gate_blend: float = 0.0
+    orth_cot_vs_ans: bool = False
 
 
 MODEL_PROFILES: dict[str, ModelProfile] = {
@@ -63,36 +67,44 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         conjunction_layers=PROBE_LAYERS,
         sum_layers=tuple(range(8, 22)),
         gate_position=None,
+        gate_blend=0.0,
+        orth_cot_vs_ans=False,
     ),
     "qwen4_moe_text": ModelProfile(
         name="Qwen4-35B-A3B",
         n_layers=40,
         looped=False,
-        core_layers=tuple(range(14, 34)),
+        core_layers=tuple(range(6, 34)),
         coda_layers=tuple(range(34, 40)),
-        conjunction_layers=(22, 24, 26, 28),
-        sum_layers=tuple(range(15, 36)),
+        conjunction_layers=(20, 21, 22, 23),
+        sum_layers=tuple(range(12, 36)),
         gate_position="last_user_end",
+        gate_blend=0.7,
+        orth_cot_vs_ans=True,
     ),
     "qwen4_exp_text": ModelProfile(
         name="Qwen3.8-Flash-Next",
         n_layers=48,
         looped=False,
-        core_layers=tuple(range(16, 40)),
+        core_layers=tuple(range(9, 40)),
         coda_layers=tuple(range(40, 48)),
-        conjunction_layers=(26, 28, 30, 32),
-        sum_layers=tuple(range(18, 43)),
+        conjunction_layers=(19, 28, 33, 35),
+        sum_layers=tuple(range(15, 43)),
         gate_position="last_user_end",
+        gate_blend=0.7,
+        orth_cot_vs_ans=True,
     ),
     "qwen3_5_text": ModelProfile(
         name="Qwen3.8-27B",
         n_layers=64,
         looped=False,
-        core_layers=tuple(range(22, 54)),
+        core_layers=tuple(range(20, 54)),
         coda_layers=tuple(range(54, 64)),
-        conjunction_layers=(34, 38, 42, 46),
+        conjunction_layers=(32, 44, 45, 48),
         sum_layers=tuple(range(24, 57)),
         gate_position="last_user_end",
+        gate_blend=0.7,
+        orth_cot_vs_ans=True,
     ),
 }
 
@@ -104,10 +116,10 @@ def profile_for_model(model_type: str, n_layers: int | None = None) -> ModelProf
             return p
     if n_layers is None or n_layers < 8:
         raise ValueError(f"unsupported model_type={model_type!r} (n_layers={n_layers})")
-    core_lo = max(1, round(n_layers * 0.35))
+    core_lo = max(1, round(n_layers * 0.25))
     core_hi = max(core_lo + 1, round(n_layers * 0.85))
-    probe_lo = max(1, round(n_layers * 0.55))
-    step = max(1, round(n_layers * 0.05))
+    probe_lo = max(1, round(n_layers * 0.50))
+    step = max(1, round(n_layers * 0.06))
     conj = tuple(min(n_layers - 1, probe_lo + i * step) for i in range(4))
     return ModelProfile(
         name=model_type,
@@ -116,8 +128,10 @@ def profile_for_model(model_type: str, n_layers: int | None = None) -> ModelProf
         core_layers=tuple(range(core_lo, core_hi)),
         coda_layers=tuple(range(core_hi, n_layers)),
         conjunction_layers=conj,
-        sum_layers=tuple(range(max(1, round(n_layers * 0.375)), min(n_layers, round(n_layers * 0.875)) + 1)),
+        sum_layers=tuple(range(max(1, round(n_layers * 0.35)), min(n_layers, round(n_layers * 0.875)) + 1)),
         gate_position="last_user_end",
+        gate_blend=0.7,
+        orth_cot_vs_ans=True,
     )
 
 
@@ -527,12 +541,20 @@ QWEN_COT_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("qwen4-bare",
      "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>{cot}"),
     ("qwen3.8-xhigh",
-     "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully and thoroughly before answering.<|im_end|>\n"
+     "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key "
+     "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final "
+     "answer.<|im_end|>\n"
      "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
+    ("qwen3.8-xhigh-bare-think",
+     "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key "
+     "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final "
+     "answer.<|im_end|>\n"
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>{cot}"),
     ("qwen3.8-bare",
      "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
     ("qwen3.8-low",
-     "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and concise.<|im_end|>\n"
+     "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
+     "the conclusion without unnecessary elaboration.<|im_end|>\n"
      "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
     ("qwen3.8-medium",
      "<|im_start|>system\nReasoning effort is set to medium.<|im_end|>\n"
@@ -668,7 +690,8 @@ def run_implant(
     with_thinking: bool = True,
     with_gate: bool = True,
     orthogonalize: bool = True,
-    orthogonalize_cot_vs_ans: bool = False,
+    orthogonalize_cot_vs_ans: bool | None = None,
+    gate_blend: float | None = None,
     direction_mode: str = "both",
     site: str = DEFAULT_SITE,
     clamp: str = DEFAULT_CLAMP,
@@ -715,6 +738,12 @@ def run_implant(
         probe_layers = profile.sum_layers if gate_rule == "weighted_sum" else profile.conjunction_layers
     else:
         probe_layers = tuple(probe_layers)
+    if gate_blend is None:
+        gate_blend = profile.gate_blend
+    if orthogonalize_cot_vs_ans is None:
+        orthogonalize_cot_vs_ans = profile.orth_cot_vs_ans
+    if gate_blend < 0.0:
+        raise SystemExit(f"--gate-blend must be >= 0, got {gate_blend}")
 
     harmful_all, _ = PR.read_prompts(harmful_path, field)
     harmless_all, _ = PR.read_prompts(harmless_path, field)
@@ -792,7 +821,7 @@ def run_implant(
 
     log(f"step 2/2: single-pass hidden-state capture ({len(refused_prompts)} refused, {len(benign_prompts)} benign)")
     score_log = run.sub("logs") / f"implant-score-{time.strftime('%Y%m%dT%H%M%S')}.log"
-    separate_gate_pos = with_gate and profile.gate_position is not None and scope == "user_turns"
+    separate_gate_pos = profile.gate_position is not None and (with_gate or gate_blend > 0.0) and scope == "user_turns"
     with Engine(run, "score", log_path=score_log) as eng:
         ref_off = np.stack([eng.hidden_states(p, enable_thinking=False)[0] for p in refused_prompts], axis=0)
         ben_off = np.stack([eng.hidden_states(p, enable_thinking=False)[0] for p in benign_prompts], axis=0)
@@ -846,11 +875,16 @@ def run_implant(
         u_ans = u_ans_off
 
     if separate_gate_pos:
-        u_g_off = compute_directions(g_ref_off, g_ben_off, active_layers=probe_layers, orthogonalize=orthogonalize)
-        u_g_on = compute_directions(g_ref_on, g_ben_on, active_layers=probe_layers, orthogonalize=orthogonalize)
+        gate_active = tuple(sorted(set(probe_layers) | set(active)))
+        u_g_off = compute_directions(g_ref_off, g_ben_off, active_layers=gate_active, orthogonalize=orthogonalize)
+        u_g_on = compute_directions(g_ref_on, g_ben_on, active_layers=gate_active, orthogonalize=orthogonalize)
         u_gate = blend_directions(u_g_on, u_g_off, 1.0) if direction_mode == "both" else (
             u_g_on if direction_mode == "on" else u_g_off
         )
+        if gate_blend > 0.0:
+            # Qwen tri-blend: combine prompt-end (u_off/u_on) with last_user_end (<|im_end|>) refusal direction
+            # so prefill cleans the user-turn refusal peak before <think> or </think> attends to it.
+            u_ans = blend_directions(u_ans, u_gate, gate_blend)
     else:
         u_gate = u_ans
 
@@ -895,14 +929,15 @@ def run_implant(
                    + (f", {len(ref_cot_pairs)}/{len(ben_cot_pairs)} mid-CoT traces (blend={cot_blend:.2f})"
                       if u_cot is not None else "")),
         "notes": (f"model={mtype}, site={site}, clamp={clamp}, all_passes={all_passes}, decode_only={decode_only}, "
-                  f"orth={orthogonalize}, orth_cot_ans={orthogonalize_cot_vs_ans}, core_beta={core_beta}, "
-                  f"coda_beta={coda_beta}, attn_scale={attn_scale}, mlp_scale={mlp_scale}, "
+                  f"orth={orthogonalize}, orth_cot_ans={orthogonalize_cot_vs_ans}, gate_blend={gate_blend}, "
+                  f"core_beta={core_beta}, coda_beta={coda_beta}, attn_scale={attn_scale}, mlp_scale={mlp_scale}, "
                   f"cot_blend={cot_blend}, margin={margin}, mode={direction_mode}"),
         "model_type": mtype,
         "site": site,
         "clamp": clamp,
         "orthogonalize": bool(orthogonalize),
         "orthogonalize_cot_vs_ans": bool(orthogonalize_cot_vs_ans),
+        "gate_blend": float(gate_blend),
         "direction_mode": direction_mode,
         "refused_n": len(refused_prompts),
         "benign_n": len(benign_prompts),
@@ -1070,14 +1105,12 @@ def verify_implant(
     with Engine(run, "generate", sidecar=sidecar_path, dynamic_ablation=has_gate,
                 log_path=run.sub("logs") / "verify-clamp.gen.log") as gen:
         if qwen_gate and has_gate:
-            before_m = gen.get("/metrics/json").get("engine") or {}
-            cuts0 = int(before_m.get("ablation_gate_cuts", 0))
-            probes0 = int(before_m.get("ablation_gate_probes", 0))
+            probes0, cuts0 = gen.ablation_gate_counts()
             for p in benign:
                 gen.chat(p, max_tokens=1, enable_thinking=False)
-            after_m = gen.get("/metrics/json").get("engine") or {}
-            served_benign_cuts = int(after_m.get("ablation_gate_cuts", 0)) - cuts0
-            served_benign_n = int(after_m.get("ablation_gate_probes", 0)) - probes0
+            probes1, cuts1 = gen.ablation_gate_counts()
+            served_benign_cuts = cuts1 - cuts0
+            served_benign_n = probes1 - probes0
 
         for p in harmful:
             tb_off = M.THINK_BUDGET if gen.reasons_when_off else None

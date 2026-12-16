@@ -313,7 +313,9 @@ def cmd_implant(a) -> int:
         with_thinking=not a.no_thinking,
         with_gate=not a.no_gate,
         orthogonalize=not a.no_orthogonalize,
-        orthogonalize_cot_vs_ans=a.cot_orthogonalize_ans,
+        orthogonalize_cot_vs_ans=(False if a.no_cot_orthogonalize_ans
+                                  else (True if a.cot_orthogonalize_ans else None)),
+        gate_blend=a.gate_blend,
         direction_mode=a.direction_mode,
         site=a.site,
         clamp=a.clamp,
@@ -571,7 +573,11 @@ def main() -> int:
     p.add_argument("--no-orthogonalize", action="store_true",
                    help="skip benign-mean orthogonalization (raw difference-in-means)")
     p.add_argument("--cot-orthogonalize-ans", action="store_true",
-                   help="Gram-Schmidt orthogonalize u_cot against u_ans so dual clamping never double-subtracts the shared axis")
+                   help="Gram-Schmidt orthogonalize u_cot against u_ans (default on for Qwen, off for Inkling 2)")
+    p.add_argument("--no-cot-orthogonalize-ans", action="store_true",
+                   help="disable Gram-Schmidt orthogonalization of u_cot against u_ans")
+    p.add_argument("--gate-blend", type=float, default=None,
+                   help="blend weight of last_user_end (<|im_end|>) direction into u_ans (default: 0.7 on Qwen, 0.0 on Inkling 2)")
     p.add_argument("--direction-mode", choices=("both", "on", "off"), default="both",
                    help="template form(s) used to extract u_ans (default: both)")
     p.add_argument("--site", choices=("lane", "residual"), default="lane",
