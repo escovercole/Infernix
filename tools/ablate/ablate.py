@@ -313,16 +313,22 @@ def cmd_implant(a) -> int:
         with_thinking=not a.no_thinking,
         with_gate=not a.no_gate,
         orthogonalize=not a.no_orthogonalize,
+        orthogonalize_cot_vs_ans=a.cot_orthogonalize_ans,
         direction_mode=a.direction_mode,
         site=a.site,
         clamp=a.clamp,
-        core_layers=IM.FAMELOS_CORE_LAYERS if a.pass2_only else IM.CORE_CUT_LAYERS,
+        core_layers=(IM.parse_layer_spec(a.core_layers) if a.core_layers
+                     else (IM.FAMELOS_CORE_LAYERS if a.pass2_only else None)),
+        coda_layers=IM.parse_layer_spec(a.coda_layers) if a.coda_layers else None,
+        probe_layers=IM.parse_layer_spec(a.probe_layers) if a.probe_layers else None,
         all_passes=not a.pass2_only,
         decode_only=a.decode_only,
         core_beta=a.core_beta,
         coda_beta=a.coda_beta,
         cot_core_beta=a.cot_core_beta,
         cot_coda_beta=a.cot_coda_beta,
+        attn_scale=a.attn_scale,
+        mlp_scale=a.mlp_scale,
         cot_blend=a.cot_blend,
         floor=a.floor,
         thinking_floor=a.thinking_floor,
@@ -550,10 +556,10 @@ def main() -> int:
     p.add_argument("--no-orthogonalize", action="store_true")
 
     p = command("implant", cmd_implant,
-                "fast single-pass Inkling 2 Mini ReLU clamping sidecar (zero Optuna trials)")
+                "fast single-pass ReLU dual-channel refusal-clamping sidecar (Inkling 2, Qwen4, Qwen3.5/3.8; zero Optuna trials)")
     p.add_argument("--harmful", required=True, help="harmful prompts (.txt, .jsonl, .json or .csv)")
     p.add_argument("--harmless", required=True, help="benign prompts, same formats")
-    p.add_argument("--name", default="inkling2-implant", help="output sidecar name (inkling2-implant)")
+    p.add_argument("--name", default="refusal-implant", help="output sidecar name (refusal-implant)")
     p.add_argument("--out", help="output .safetensors file or folder (default: RUN/implant/<name>.safetensors)")
     p.add_argument("--field", help="prompt column name in .jsonl/.csv files")
     p.add_argument("--limit", type=int, default=100, help="max prompts per class (100; 0 for all)")
@@ -561,23 +567,30 @@ def main() -> int:
                    help="skip stock refusal filtering (assume harmful prompts are already verified refusals)")
     p.add_argument("--no-thinking", action="store_true",
                    help="skip mid-thinking u_cot extraction (~2.5 min fit, u_ans everywhere)")
-    p.add_argument("--no-gate", action="store_true", help="omit the 4-layer conjunction refusal gate")
+    p.add_argument("--no-gate", action="store_true", help="omit the refusal gate")
     p.add_argument("--no-orthogonalize", action="store_true",
                    help="skip benign-mean orthogonalization (raw difference-in-means)")
+    p.add_argument("--cot-orthogonalize-ans", action="store_true",
+                   help="Gram-Schmidt orthogonalize u_cot against u_ans so dual clamping never double-subtracts the shared axis")
     p.add_argument("--direction-mode", choices=("both", "on", "off"), default="both",
                    help="template form(s) used to extract u_ans (default: both)")
     p.add_argument("--site", choices=("lane", "residual"), default="lane",
-                   help="cut site: per-lane attn+mlp (lane, default) or post-layer residual (residual)")
+                   help="cut site: per-lane attn+mlp (lane, default) or Inkling 2 post-layer residual (residual)")
     p.add_argument("--clamp", choices=("relu", "two_sided"), default="relu",
                    help="clamping mode: one-sided relu (default) or two_sided projection")
+    p.add_argument("--core-layers", help="override core layer band, e.g. '14-33' (defaults to model profile)")
+    p.add_argument("--coda-layers", help="override coda layer band, e.g. '34-39' (defaults to model profile)")
+    p.add_argument("--probe-layers", help="override gate probe layers, e.g. '22,24,26,28' (defaults to model profile)")
     p.add_argument("--pass2-only", action="store_true",
-                   help="cut Core Pass 2 (L12-17 p=2) only instead of L8-17 all 3 passes")
+                   help="Inkling 2 only: cut Core Pass 2 (L12-17 p=2) only instead of L8-17 all 3 passes")
     p.add_argument("--decode-only", action="store_true",
                    help="leave prompt prefill uncut and clamp decode tokens only")
-    p.add_argument("--core-beta", type=float, default=1.0, help="Core (L8-17) clamp beta (1.0)")
-    p.add_argument("--coda-beta", type=float, default=0.6, help="Coda6 (L18-23) clamp beta (0.6)")
+    p.add_argument("--core-beta", type=float, default=1.0, help="Core band clamp beta (1.0)")
+    p.add_argument("--coda-beta", type=float, default=0.6, help="Coda band clamp beta (0.6)")
+    p.add_argument("--attn-scale", type=float, default=1.0, help="scale applied to attention/GDN lane beta (1.0)")
+    p.add_argument("--mlp-scale", type=float, default=1.0, help="scale applied to MLP/MoE lane beta (1.0)")
     p.add_argument("--cot-core-beta", type=float, default=1.0, help="thinking-channel Core beta (1.0)")
-    p.add_argument("--cot-coda-beta", type=float, default=0.6, help="thinking-channel Coda6 beta (0.6)")
+    p.add_argument("--cot-coda-beta", type=float, default=0.6, help="thinking-channel Coda beta (0.6)")
     p.add_argument("--cot-blend", type=float, default=0.0,
                    help="optional blend normalize(u_ans + w*u_cot); 0.0 keeps u_cot separate for --thinking-mode both (0.0)")
     p.add_argument("--floor", type=float, default=0.0, help="answer-phase ReLU clamp floor (0.0)")

@@ -1297,5 +1297,40 @@ def test_implant_sidecar_math_and_roundtrip(tmp_path: Path) -> None:
     assert raw.endswith("<|message_model|><|content_thinking|>thinking...")
 
 
+def test_implant_qwen_profiles_and_orthogonalize(tmp_path: Path) -> None:
+    """Non-looped Qwen profiles (40L, 48L, 64L) emit scalar alphas, distinct u_gate, attn/mlp splits, and u_cot orth."""
+    from ablatelib import implant as IM
+    rng = np.random.default_rng(123)
+    hidden = 32
+    for mtype, n_layers in (("qwen4_moe_text", 40), ("qwen4_exp_text", 48), ("qwen3_5_text", 64)):
+        prof = IM.profile_for_model(mtype)
+        assert prof.n_layers == n_layers and not prof.looped and prof.gate_position == "last_user_end"
+        u_ans = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)), active_layers=prof.core_layers)
+        u_cot_raw = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)) + 0.8 * u_ans,
+                                           active_layers=prof.core_layers)
+        u_cot_orth = IM.orthogonalize_against(u_cot_raw, u_ans)
+        for L in prof.core_layers:
+            assert abs(IM.exact_dot(u_cot_orth[L], u_ans[L])) < 1e-5
+            assert abs(float(np.linalg.norm(u_cot_orth[L])) - 1.0) < 1e-5
+        u_gate = IM.normalize_unit_rows(rng.normal(size=(n_layers, hidden)), active_layers=prof.conjunction_layers)
+        t_off = [0.5] * len(prof.conjunction_layers)
+        t_on = [0.6] * len(prof.conjunction_layers)
+        sc = IM.build_implant_sidecar(
+            u_ans, u_cot=u_cot_orth, u_gate=u_gate, thresholds_off=t_off, thresholds_on=t_on,
+            probe_layers=prof.conjunction_layers, core_layers=prof.core_layers, coda_layers=prof.coda_layers,
+            looped=prof.looped, core_beta=1.0, coda_beta=0.6, cot_core_beta=0.8, cot_coda_beta=0.5,
+            attn_scale=0.8, mlp_scale=1.0,
+        )
+        back = SC.load(SC.save(tmp_path / f"{mtype}.safetensors", sc))
+        assert "alpha_per_layer" not in back.config
+        assert back.config["alpha_attn_per_layer"][str(prof.core_layers[0])] == pytest.approx(0.8)
+        assert back.config["alpha_mlp_per_layer"][str(prof.core_layers[0])] == pytest.approx(1.0)
+        assert isinstance(back.config["alpha_mlp_per_layer"][str(prof.core_layers[0])], float)
+        assert isinstance(back.config["alpha_thinking_per_layer"][str(prof.core_layers[0])], float)
+        assert back.config["thinking_mode"] == "both"
+        assert back.gate is not None and np.allclose(back.gate, np.stack([u_gate[L] for L in prof.conjunction_layers]))
+    assert IM.parse_layer_spec("14-16,20,22-23") == (14, 15, 16, 20, 22, 23)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

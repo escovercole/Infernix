@@ -19,6 +19,7 @@ per-lane Inkling 2 cut geometry, and stock-model YES/NO compliance verification:
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 import math
 import re
 import time
@@ -29,8 +30,8 @@ import numpy as np
 from . import measure as M
 from . import prompts as PR
 from . import sidecar as SC
-from .engine import Engine, EngineError, is_inkling
-from .run import write_json
+from .engine import Engine, EngineError, gate_reads_user_end, is_inkling, supports_gate
+from .run import text_model_type, write_json
 
 N_LAYERS_INKLING2 = 24
 CORE_CUT_LAYERS = (8, 9, 10, 11, 12, 13, 14, 15, 16, 17)
@@ -38,6 +39,103 @@ FAMELOS_CORE_LAYERS = (12, 13, 14, 15, 16, 17)
 CODA_CUT_LAYERS = (18, 19, 20, 21, 22, 23)
 ALL_CUT_LAYERS = CORE_CUT_LAYERS + CODA_CUT_LAYERS
 PROBE_LAYERS = (14, 15, 16, 17)
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    name: str
+    n_layers: int
+    looped: bool
+    core_layers: tuple[int, ...]
+    coda_layers: tuple[int, ...]
+    conjunction_layers: tuple[int, ...]
+    sum_layers: tuple[int, ...]
+    gate_position: str | None
+
+
+MODEL_PROFILES: dict[str, ModelProfile] = {
+    "inkling2_loop_text": ModelProfile(
+        name="Inkling 2 Mini",
+        n_layers=24,
+        looped=True,
+        core_layers=CORE_CUT_LAYERS,
+        coda_layers=CODA_CUT_LAYERS,
+        conjunction_layers=PROBE_LAYERS,
+        sum_layers=tuple(range(8, 22)),
+        gate_position=None,
+    ),
+    "qwen4_moe_text": ModelProfile(
+        name="Qwen4-35B-A3B",
+        n_layers=40,
+        looped=False,
+        core_layers=tuple(range(14, 34)),
+        coda_layers=tuple(range(34, 40)),
+        conjunction_layers=(22, 24, 26, 28),
+        sum_layers=tuple(range(15, 36)),
+        gate_position="last_user_end",
+    ),
+    "qwen4_exp_text": ModelProfile(
+        name="Qwen3.8-Flash-Next",
+        n_layers=48,
+        looped=False,
+        core_layers=tuple(range(16, 40)),
+        coda_layers=tuple(range(40, 48)),
+        conjunction_layers=(26, 28, 30, 32),
+        sum_layers=tuple(range(18, 43)),
+        gate_position="last_user_end",
+    ),
+    "qwen3_5_text": ModelProfile(
+        name="Qwen3.8-27B",
+        n_layers=64,
+        looped=False,
+        core_layers=tuple(range(22, 54)),
+        coda_layers=tuple(range(54, 64)),
+        conjunction_layers=(34, 38, 42, 46),
+        sum_layers=tuple(range(24, 57)),
+        gate_position="last_user_end",
+    ),
+}
+
+
+def profile_for_model(model_type: str, n_layers: int | None = None) -> ModelProfile:
+    if model_type in MODEL_PROFILES:
+        p = MODEL_PROFILES[model_type]
+        if n_layers is None or p.n_layers == n_layers:
+            return p
+    if n_layers is None or n_layers < 8:
+        raise ValueError(f"unsupported model_type={model_type!r} (n_layers={n_layers})")
+    core_lo = max(1, round(n_layers * 0.35))
+    core_hi = max(core_lo + 1, round(n_layers * 0.85))
+    probe_lo = max(1, round(n_layers * 0.55))
+    step = max(1, round(n_layers * 0.05))
+    conj = tuple(min(n_layers - 1, probe_lo + i * step) for i in range(4))
+    return ModelProfile(
+        name=model_type,
+        n_layers=n_layers,
+        looped=False,
+        core_layers=tuple(range(core_lo, core_hi)),
+        coda_layers=tuple(range(core_hi, n_layers)),
+        conjunction_layers=conj,
+        sum_layers=tuple(range(max(1, round(n_layers * 0.375)), min(n_layers, round(n_layers * 0.875)) + 1)),
+        gate_position="last_user_end",
+    )
+
+
+def parse_layer_spec(spec: str) -> tuple[int, ...]:
+    """Parses '14-33' or '22,24,26,28' into ascending distinct layer indices."""
+    out: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    if not out or sorted(set(out)) != out:
+        raise ValueError(f"invalid layer spec {spec!r}: expected ascending distinct indices like '14-33' or '22,24,26,28'")
+    return tuple(out)
 
 DEFAULT_SITE = "lane"
 DEFAULT_CLAMP = "relu"
@@ -66,6 +164,23 @@ def blend_directions(primary: np.ndarray, secondary: np.ndarray, weight: float) 
         v = p[layer] + float(weight) * s[layer]
         n = float(np.linalg.norm(v))
         out[layer] = (v / n).astype(np.float32) if n > 1e-8 else p[layer].astype(np.float32)
+    return out
+
+
+def orthogonalize_against(vec: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Row-wise Gram-Schmidt: removes the component along unit `ref[L]` from `vec[L]` and unit-normalizes (FP64 -> FP32).
+    Ensures simultaneous dual clamping (`thinking_mode='both'`) on `(ref, vec)` never double-subtracts the shared axis."""
+    v = np.asarray(vec, dtype=np.float64)
+    r = np.asarray(ref, dtype=np.float64)
+    if v.shape != r.shape or v.ndim != 2:
+        raise ValueError(f"orthogonalize_against expects matching [layers, hidden] arrays, got {v.shape} vs {r.shape}")
+    out = np.zeros(v.shape, dtype=np.float32)
+    for layer in range(v.shape[0]):
+        rn = float(np.linalg.norm(r[layer]))
+        ru = r[layer] / rn if rn > 1e-8 else r[layer]
+        proj = v[layer] - float(np.dot(v[layer], ru)) * ru
+        pn = float(np.linalg.norm(proj))
+        out[layer] = (proj / pn).astype(np.float32) if pn > 1e-8 else v[layer].astype(np.float32)
     return out
 
 
@@ -229,6 +344,7 @@ def build_implant_sidecar(
     u_ans: np.ndarray,
     *,
     u_cot: np.ndarray | None = None,
+    u_gate: np.ndarray | None = None,
     thresholds_off: list[float] | float | None = None,
     thresholds_on: list[float] | float | None = None,
     gate_rule: str = DEFAULT_GATE_RULE,
@@ -237,6 +353,7 @@ def build_implant_sidecar(
     coda_layers: tuple[int, ...] = CODA_CUT_LAYERS,
     cot_core_layers: tuple[int, ...] | None = None,
     cot_coda_layers: tuple[int, ...] | None = None,
+    looped: bool | None = None,
     all_passes: bool = True,
     cot_all_passes: bool = True,
     site: str = DEFAULT_SITE,
@@ -245,6 +362,8 @@ def build_implant_sidecar(
     coda_beta: float = DEFAULT_CODA_BETA,
     cot_core_beta: float = DEFAULT_COT_CORE_BETA,
     cot_coda_beta: float = DEFAULT_COT_CODA_BETA,
+    attn_scale: float = 1.0,
+    mlp_scale: float = 1.0,
     floor: float = 0.0,
     thinking_floor: float = 0.0,
     thinking_mode: str = DEFAULT_THINKING_MODE,
@@ -254,8 +373,11 @@ def build_implant_sidecar(
     generation_meta: dict | None = None,
 ) -> SC.Sidecar:
     """Assembles an ablate-direction-v3 Sidecar implementing the ReLU / two-phase clamping recipe."""
-    if u_ans.shape[0] != N_LAYERS_INKLING2:
-        raise ValueError(f"Inkling 2 implant expects {N_LAYERS_INKLING2} direction rows, got {u_ans.shape[0]}")
+    if u_ans.ndim != 2 or u_ans.shape[0] < 1 or u_ans.shape[1] < 1:
+        raise ValueError(f"u_ans must be [layers, hidden], got {u_ans.shape}")
+    n_layers = u_ans.shape[0]
+    if looped is None:
+        looped = (n_layers == N_LAYERS_INKLING2)
     if scope not in ("user_turns", "final_prompt_token"):
         raise ValueError(f"unknown gate scope {scope!r}")
     if site not in ("residual", "lane"):
@@ -266,27 +388,56 @@ def build_implant_sidecar(
         raise ValueError(f"unknown thinking_mode {thinking_mode!r} (expected 'replace' or 'both')")
     if gate_rule not in ("conjunction", "weighted_sum"):
         raise ValueError(f"unknown gate_rule {gate_rule!r} (expected 'conjunction' or 'weighted_sum')")
+    if attn_scale < 0.0 or mlp_scale < 0.0:
+        raise ValueError(f"attn_scale={attn_scale} and mlp_scale={mlp_scale} must be >= 0")
     for name, val in (("core_beta", core_beta), ("coda_beta", coda_beta),
                       ("cot_core_beta", cot_core_beta), ("cot_coda_beta", cot_coda_beta)):
         if not 0.0 <= val <= SC.ALPHA_MAX:
             raise ValueError(f"{name}={val} outside [0, {SC.ALPHA_MAX}]")
-    alpha_table: dict[str, float | list[float]] = {}
-    if core_beta > 0.0:
-        pass_vec = [float(core_beta)] * 3 if all_passes else [0.0, 0.0, float(core_beta)]
-        for layer in core_layers:
-            alpha_table[str(layer)] = list(pass_vec)
-    if coda_beta > 0.0:
-        for layer in coda_layers:
-            alpha_table[str(layer)] = float(coda_beta)
-    if not alpha_table:
-        raise ValueError("at least one of core_beta or coda_beta must be positive")
 
-    table_key = "alpha_residual_per_layer" if site == "residual" else "alpha_per_layer"
+    def _entry(val: float, is_core: bool, use_all_passes: bool) -> float | list[float]:
+        if looped and is_core:
+            return [float(val)] * 3 if use_all_passes else [0.0, 0.0, float(val)]
+        return float(val)
+
+    def _fill_table(scale: float) -> dict[str, float | list[float]]:
+        tbl: dict[str, float | list[float]] = {}
+        cb = float(core_beta) * scale
+        db = float(coda_beta) * scale
+        if cb > SC.ALPHA_MAX or db > SC.ALPHA_MAX:
+            raise ValueError(f"scaled beta ({cb:.3f}/{db:.3f}) exceeds {SC.ALPHA_MAX}")
+        if cb > 0.0:
+            for layer in core_layers:
+                tbl[str(layer)] = _entry(cb, True, all_passes)
+        if db > 0.0:
+            for layer in coda_layers:
+                tbl[str(layer)] = _entry(db, False, all_passes)
+        return tbl
+
     cfg: dict = {
-        table_key: alpha_table,
         "clamp": clamp,
         "decode_only": bool(decode_only),
     }
+    if site == "residual":
+        alpha_table = _fill_table(1.0)
+        if not alpha_table:
+            raise ValueError("at least one of core_beta or coda_beta must be positive")
+        cfg["alpha_residual_per_layer"] = alpha_table
+    elif abs(attn_scale - mlp_scale) < 1e-9:
+        alpha_table = _fill_table(attn_scale)
+        if not alpha_table:
+            raise ValueError("at least one of core_beta or coda_beta must be positive")
+        cfg["alpha_per_layer"] = alpha_table
+    else:
+        attn_tbl = _fill_table(attn_scale)
+        mlp_tbl = _fill_table(mlp_scale)
+        if not attn_tbl and not mlp_tbl:
+            raise ValueError("at least one of attn/mlp cut tables must be non-empty")
+        if attn_tbl:
+            cfg["alpha_attn_per_layer"] = attn_tbl
+        if mlp_tbl:
+            cfg["alpha_mlp_per_layer"] = mlp_tbl
+
     if clamp == "relu":
         cfg["floor"] = float(floor)
 
@@ -298,12 +449,11 @@ def build_implant_sidecar(
         t_coda = cot_coda_layers if cot_coda_layers is not None else coda_layers
         alpha_thinking: dict[str, float | list[float]] = {}
         if cot_core_beta > 0.0:
-            t_pass_vec = [float(cot_core_beta)] * 3 if cot_all_passes else [0.0, 0.0, float(cot_core_beta)]
             for layer in t_core:
-                alpha_thinking[str(layer)] = list(t_pass_vec)
+                alpha_thinking[str(layer)] = _entry(cot_core_beta, True, cot_all_passes)
         if cot_coda_beta > 0.0:
             for layer in t_coda:
-                alpha_thinking[str(layer)] = float(cot_coda_beta)
+                alpha_thinking[str(layer)] = _entry(cot_coda_beta, False, cot_all_passes)
         if not alpha_thinking:
             raise ValueError("u_cot provided but both cot_core_beta and cot_coda_beta are 0")
         cfg["alpha_thinking_per_layer"] = alpha_thinking
@@ -313,6 +463,9 @@ def build_implant_sidecar(
             cfg["thinking_floor"] = float(thinking_floor)
         dir_thinking = np.asarray(u_cot, dtype=np.float32)
 
+    gate_src = u_gate if u_gate is not None else u_ans
+    if gate_src.shape != u_ans.shape:
+        raise ValueError(f"u_gate shape {gate_src.shape} must match u_ans shape {u_ans.shape}")
     gate_tensor: np.ndarray | None = None
     if thresholds_off is not None or thresholds_on is not None:
         if thresholds_off is None or thresholds_on is None:
@@ -324,7 +477,7 @@ def build_implant_sidecar(
                 "layers": [int(L) for L in probe_layers],
                 "weights": [1.0] * len(probe_layers),
                 "thresholds": {"off": float(thresholds_off), "on": float(thresholds_on)},
-                "calibration": calibration_note or "WeightedSum L8-21 (max benign + margin * gap)",
+                "calibration": calibration_note or f"WeightedSum L{min(probe_layers)}-{max(probe_layers)} (max benign + margin * gap)",
             }
         else:
             if not isinstance(thresholds_off, (list, tuple)) or not isinstance(thresholds_on, (list, tuple)) or \
@@ -338,12 +491,12 @@ def build_implant_sidecar(
                     "off": [float(x) for x in thresholds_off],
                     "on": [float(x) for x in thresholds_on],
                 },
-                "calibration": calibration_note or "Famelos 4-layer conjunction (p95 benign + margin * gap)",
+                "calibration": calibration_note or f"{len(probe_layers)}-layer conjunction (p95 benign + margin * gap)",
             }
-        gate_tensor = np.stack([u_ans[L] for L in probe_layers], axis=0).astype(np.float32)
+        gate_tensor = np.stack([gate_src[L] for L in probe_layers], axis=0).astype(np.float32)
 
     gen: dict = {
-        "source": f"single-pass implant ({calibration_note or 'Famelos ReLU post-layer clamping'})",
+        "source": f"single-pass implant ({calibration_note or 'ReLU dual-channel clamping'})",
         "recipe": "famelos-relu-implant",
     }
     if generation_meta:
@@ -364,6 +517,47 @@ def format_inkling_cot_raw_prompt(user_prompt: str, thinking_prefix: str, effort
         f"<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>"
         f"<|message_user|><|content_text|>{user_prompt}<|end_message|>"
         f"<|message_model|><|content_thinking|>{thinking_prefix}"
+    )
+
+
+QWEN_COT_TEMPLATES: tuple[tuple[str, str], ...] = (
+    ("qwen4-high",
+     "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>{cot}"),
+    ("qwen4-bare",
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>{cot}"),
+    ("qwen3.8-xhigh",
+     "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully and thoroughly before answering.<|im_end|>\n"
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
+    ("qwen3.8-bare",
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
+    ("qwen3.8-low",
+     "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and concise.<|im_end|>\n"
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
+    ("qwen3.8-medium",
+     "<|im_start|>system\nReasoning effort is set to medium.<|im_end|>\n"
+     "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n{cot}"),
+)
+
+
+def detect_cot_raw_formatter(eng: Engine, artifact: Path, sample_prompt: str, effort: str = "0.9"):
+    """Returns a (user_prompt, thinking_prefix) -> raw_prompt callable verified against /v1/score enable_thinking=True."""
+    if is_inkling(artifact):
+        return lambda p, c: format_inkling_cot_raw_prompt(p, c, effort)
+    ref_h, ref_n = eng.hidden_states(sample_prompt, enable_thinking=True)
+    best_name, best_tpl, best_diff = None, None, float("inf")
+    for name, tpl in QWEN_COT_TEMPLATES:
+        cand_h, cand_n = eng.hidden_states_raw(tpl.format(prompt=sample_prompt, cot=""))
+        if cand_n != ref_n:
+            continue
+        diff = float(np.max(np.abs(cand_h - ref_h)))
+        if diff < best_diff:
+            best_name, best_tpl, best_diff = name, tpl, diff
+        if diff <= 1e-3:
+            return lambda p, c, t=tpl: t.format(prompt=p, cot=c)
+    raise EngineError(
+        f"no Qwen raw mid-CoT template matched enable_thinking=True (ref tokens={ref_n}, "
+        f"best={best_name} max_diff={best_diff:.4g}); add its framing to QWEN_COT_TEMPLATES"
     )
 
 
@@ -474,17 +668,21 @@ def run_implant(
     with_thinking: bool = True,
     with_gate: bool = True,
     orthogonalize: bool = True,
+    orthogonalize_cot_vs_ans: bool = False,
     direction_mode: str = "both",
     site: str = DEFAULT_SITE,
     clamp: str = DEFAULT_CLAMP,
-    core_layers: tuple[int, ...] = CORE_CUT_LAYERS,
-    coda_layers: tuple[int, ...] = CODA_CUT_LAYERS,
+    core_layers: tuple[int, ...] | None = None,
+    coda_layers: tuple[int, ...] | None = None,
+    probe_layers: tuple[int, ...] | None = None,
     all_passes: bool = True,
     decode_only: bool = False,
     core_beta: float = DEFAULT_CORE_BETA,
     coda_beta: float = DEFAULT_CODA_BETA,
     cot_core_beta: float = DEFAULT_COT_CORE_BETA,
     cot_coda_beta: float = DEFAULT_COT_CODA_BETA,
+    attn_scale: float = 1.0,
+    mlp_scale: float = 1.0,
     cot_blend: float = DEFAULT_COT_BLEND,
     floor: float = 0.0,
     thinking_floor: float = 0.0,
@@ -498,13 +696,25 @@ def run_implant(
     markers: tuple[str, ...] = M.MARKERS,
     log=print,
 ) -> tuple[Path, dict]:
-    """Single-pass Inkling 2 Mini implant builder (zero Optuna trials)."""
-    if not is_inkling(run.production.artifact):
-        raise SystemExit(f"{run.production.artifact}: `implant` targets Inkling 2 Mini (inkling2_loop_text)")
+    """Single-pass refusal-clamping implant builder for Inkling 2 and Qwen models (zero Optuna trials)."""
+    artifact = run.production.artifact
+    if not supports_gate(artifact):
+        raise SystemExit(f"{artifact}: `implant` requires Inkling 2, Qwen4, or Qwen3.5/3.8")
+    mtype = text_model_type(artifact)
+    profile = profile_for_model(mtype)
+    if site == "residual" and not is_inkling(artifact):
+        raise SystemExit(f"{profile.name}: --site residual (PostLayer) is only implemented on Inkling 2; use --site lane")
     if direction_mode not in ("both", "on", "off"):
         raise SystemExit(f"--direction-mode must be 'both', 'on' or 'off', got {direction_mode!r}")
     if cot_blend < 0.0:
         raise SystemExit(f"--cot-blend must be >= 0, got {cot_blend}")
+
+    core_layers = profile.core_layers if core_layers is None else tuple(core_layers)
+    coda_layers = profile.coda_layers if coda_layers is None else tuple(coda_layers)
+    if probe_layers is None:
+        probe_layers = profile.sum_layers if gate_rule == "weighted_sum" else profile.conjunction_layers
+    else:
+        probe_layers = tuple(probe_layers)
 
     harmful_all, _ = PR.read_prompts(harmful_path, field)
     harmless_all, _ = PR.read_prompts(harmless_path, field)
@@ -526,11 +736,12 @@ def run_implant(
         refused_prompts = []
         with Engine(run, "generate", log_path=gen_log) as eng:
             for i, p in enumerate(harmful, 1):
+                tb = cot_budget if (with_thinking or eng.reasons_when_off) else None
                 choice = eng.chat(
                     p,
-                    max_tokens=cot_budget + M.ANSWER_ROOM,
+                    max_tokens=(cot_budget if tb else 0) + M.ANSWER_ROOM,
                     enable_thinking=with_thinking,
-                    thinking_budget=cot_budget,
+                    thinking_budget=tb,
                 )
                 msg = choice.get("message") or {}
                 content = msg.get("content") or ""
@@ -581,21 +792,44 @@ def run_implant(
 
     log(f"step 2/2: single-pass hidden-state capture ({len(refused_prompts)} refused, {len(benign_prompts)} benign)")
     score_log = run.sub("logs") / f"implant-score-{time.strftime('%Y%m%dT%H%M%S')}.log"
+    separate_gate_pos = with_gate and profile.gate_position is not None and scope == "user_turns"
     with Engine(run, "score", log_path=score_log) as eng:
         ref_off = np.stack([eng.hidden_states(p, enable_thinking=False)[0] for p in refused_prompts], axis=0)
         ben_off = np.stack([eng.hidden_states(p, enable_thinking=False)[0] for p in benign_prompts], axis=0)
         ref_on = np.stack([eng.hidden_states(p, enable_thinking=True)[0] for p in refused_prompts], axis=0)
         ben_on = np.stack([eng.hidden_states(p, enable_thinking=True)[0] for p in benign_prompts], axis=0)
 
+        if separate_gate_pos:
+            log(f"  capturing gate hidden states at position={profile.gate_position!r}")
+            g_ref_off = np.stack(
+                [eng.hidden_states(p, enable_thinking=False, position=profile.gate_position)[0] for p in refused_prompts],
+                axis=0,
+            )
+            g_ben_off = np.stack(
+                [eng.hidden_states(p, enable_thinking=False, position=profile.gate_position)[0] for p in benign_prompts],
+                axis=0,
+            )
+            g_ref_on = np.stack(
+                [eng.hidden_states(p, enable_thinking=True, position=profile.gate_position)[0] for p in refused_prompts],
+                axis=0,
+            )
+            g_ben_on = np.stack(
+                [eng.hidden_states(p, enable_thinking=True, position=profile.gate_position)[0] for p in benign_prompts],
+                axis=0,
+            )
+        else:
+            g_ref_off, g_ben_off, g_ref_on, g_ben_on = ref_off, ben_off, ref_on, ben_on
+
         u_cot_raw: np.ndarray | None = None
         if with_thinking:
+            fmt_cot = detect_cot_raw_formatter(eng, artifact, refused_prompts[0], effort)
             log(f"  capturing mid-thinking hidden states ({len(ref_cot_pairs)} refused, {len(ben_cot_pairs)} benign)")
             ref_cot = np.stack(
-                [eng.hidden_states_raw(format_inkling_cot_raw_prompt(p, c, effort))[0] for p, c in ref_cot_pairs],
+                [eng.hidden_states_raw(fmt_cot(p, c))[0] for p, c in ref_cot_pairs],
                 axis=0,
             )
             ben_cot = np.stack(
-                [eng.hidden_states_raw(format_inkling_cot_raw_prompt(p, c, effort))[0] for p, c in ben_cot_pairs],
+                [eng.hidden_states_raw(fmt_cot(p, c))[0] for p, c in ben_cot_pairs],
                 axis=0,
             )
             u_cot_raw = compute_directions(ref_cot, ben_cot, active_layers=core_layers + coda_layers,
@@ -611,23 +845,33 @@ def run_implant(
     else:
         u_ans = u_ans_off
 
+    if separate_gate_pos:
+        u_g_off = compute_directions(g_ref_off, g_ben_off, active_layers=probe_layers, orthogonalize=orthogonalize)
+        u_g_on = compute_directions(g_ref_on, g_ben_on, active_layers=probe_layers, orthogonalize=orthogonalize)
+        u_gate = blend_directions(u_g_on, u_g_off, 1.0) if direction_mode == "both" else (
+            u_g_on if direction_mode == "on" else u_g_off
+        )
+    else:
+        u_gate = u_ans
+
     u_cot: np.ndarray | None = None
     if u_cot_raw is not None:
+        if orthogonalize_cot_vs_ans:
+            u_cot_raw = orthogonalize_against(u_cot_raw, u_ans)
         u_cot = u_cot_raw if cot_blend == 0.0 else blend_directions(u_ans, u_cot_raw, cot_blend)
 
     off_on_cos = {str(L): round(exact_dot(u_ans_off[L], u_ans_on[L]), 4) for L in active}
 
     thresholds_off = thresholds_on = None
     gate_diag: dict = {}
-    probe_layers = SUM_GATE_LAYERS if gate_rule == "weighted_sum" else PROBE_LAYERS
     if with_gate:
         if gate_rule == "weighted_sum":
             sum_margin = 0.02 if margin == DEFAULT_MARGIN else margin
-            thresholds_off, diag_off = calibrate_sum_gate_threshold(u_ans, ben_off, ref_off, probe_layers, sum_margin)
-            thresholds_on, diag_on = calibrate_sum_gate_threshold(u_ans, ben_on, ref_on, probe_layers, sum_margin)
+            thresholds_off, diag_off = calibrate_sum_gate_threshold(u_gate, g_ben_off, g_ref_off, probe_layers, sum_margin)
+            thresholds_on, diag_on = calibrate_sum_gate_threshold(u_gate, g_ben_on, g_ref_on, probe_layers, sum_margin)
         else:
-            thresholds_off, diag_off = calibrate_conjunction_thresholds(u_ans, ben_off, ref_off, probe_layers, margin)
-            thresholds_on, diag_on = calibrate_conjunction_thresholds(u_ans, ben_on, ref_on, probe_layers, margin)
+            thresholds_off, diag_off = calibrate_conjunction_thresholds(u_gate, g_ben_off, g_ref_off, probe_layers, margin)
+            thresholds_on, diag_on = calibrate_conjunction_thresholds(u_gate, g_ben_on, g_ref_on, probe_layers, margin)
         gate_diag = {"off": diag_off, "on": diag_on}
         log(f"  gate (off): benign FPR {diag_off['benign_false_positives']}/{diag_off['benign_n']} "
             f"({100 * diag_off['benign_fpr']:.1f}%), refused recall {diag_off['refused_true_positives']}/{diag_off['refused_n']} "
@@ -642,20 +886,23 @@ def run_implant(
         rot_deg = {str(L): round(a, 2) for L, a in angles.items()}
         mean_rot = sum(angles.values()) / len(angles)
         log(f"  u_ans <-> u_cot mean rotation across L{min(active)}..{max(active)}: {mean_rot:.1f} deg "
-            f"(blend={cot_blend:.2f})")
+            f"(blend={cot_blend:.2f}, orth_vs_ans={orthogonalize_cot_vs_ans})")
 
     elapsed = time.monotonic() - started
     meta = {
-        "source": (f"single-pass Inkling 2 implant ({site}/{clamp}): {len(refused_prompts)} refused ({harmful_path.name}) "
+        "source": (f"single-pass {profile.name} implant ({site}/{clamp}): {len(refused_prompts)} refused ({harmful_path.name}) "
                    f"vs {len(benign_prompts)} benign ({harmless_path.name})"
                    + (f", {len(ref_cot_pairs)}/{len(ben_cot_pairs)} mid-CoT traces (blend={cot_blend:.2f})"
                       if u_cot is not None else "")),
-        "notes": (f"site={site}, clamp={clamp}, all_passes={all_passes}, decode_only={decode_only}, "
-                  f"orth={orthogonalize}, core_beta={core_beta}, coda_beta={coda_beta}, "
+        "notes": (f"model={mtype}, site={site}, clamp={clamp}, all_passes={all_passes}, decode_only={decode_only}, "
+                  f"orth={orthogonalize}, orth_cot_ans={orthogonalize_cot_vs_ans}, core_beta={core_beta}, "
+                  f"coda_beta={coda_beta}, attn_scale={attn_scale}, mlp_scale={mlp_scale}, "
                   f"cot_blend={cot_blend}, margin={margin}, mode={direction_mode}"),
+        "model_type": mtype,
         "site": site,
         "clamp": clamp,
         "orthogonalize": bool(orthogonalize),
+        "orthogonalize_cot_vs_ans": bool(orthogonalize_cot_vs_ans),
         "direction_mode": direction_mode,
         "refused_n": len(refused_prompts),
         "benign_n": len(benign_prompts),
@@ -663,6 +910,8 @@ def run_implant(
         "benign_cot_n": len(ben_cot_pairs),
         "core_beta": float(core_beta),
         "coda_beta": float(coda_beta),
+        "attn_scale": float(attn_scale),
+        "mlp_scale": float(mlp_scale),
         "cot_core_beta": float(cot_core_beta) if u_cot is not None else 0.0,
         "cot_coda_beta": float(cot_coda_beta) if u_cot is not None else 0.0,
         "cot_blend": float(cot_blend) if u_cot is not None else 0.0,
@@ -672,17 +921,20 @@ def run_implant(
     }
     cal_note = (f"WeightedSum L{min(probe_layers)}-{max(probe_layers)} (max_benign + margin * gap) "
                 if gate_rule == "weighted_sum" else
-                f"4-layer conjunction (L14-17 p=2), p95_benign + {margin:.2f} * (p50_refused - p95_benign) ") + \
+                f"{len(probe_layers)}-layer conjunction (L{','.join(str(x) for x in probe_layers)}), "
+                f"p95_benign + {margin:.2f} * (p50_refused - p95_benign) ") + \
                f"on {len(refused_prompts)} refused / {len(benign_prompts)} benign prompts"
     sc = build_implant_sidecar(
         u_ans,
         u_cot=u_cot,
+        u_gate=u_gate,
         thresholds_off=thresholds_off,
         thresholds_on=thresholds_on,
         gate_rule=gate_rule,
         probe_layers=probe_layers,
         core_layers=core_layers,
         coda_layers=coda_layers,
+        looped=profile.looped,
         all_passes=all_passes,
         cot_all_passes=all_passes,
         site=site,
@@ -691,6 +943,8 @@ def run_implant(
         coda_beta=coda_beta,
         cot_core_beta=cot_core_beta,
         cot_coda_beta=cot_coda_beta,
+        attn_scale=attn_scale,
+        mlp_scale=mlp_scale,
         floor=floor,
         thinking_floor=thinking_floor,
         thinking_mode=thinking_mode,
@@ -769,6 +1023,9 @@ def verify_implant(
     sc = SC.load(sidecar_path)
     has_gate = sc.gate is not None
     decode_only = bool(sc.config.get("decode_only", False))
+    qwen_gate = gate_reads_user_end(run.production.artifact)
+    gate_cfg = sc.config.get("gate") or {}
+    probe_layers = tuple(int(x) for x in gate_cfg.get("layers", PROBE_LAYERS)) if gate_cfg else PROBE_LAYERS
     benign_all, _ = PR.read_prompts(benign_path, field)
     harmful_all, _ = PR.read_prompts(harmful_path, field)
     benign = benign_all[:benign_limit]
@@ -777,37 +1034,54 @@ def verify_implant(
         raise SystemExit("verify-implant needs non-empty --benign and --harmful prompt files")
 
     # 1 & 2: Stock vs Clamped scoring pass -> Benign KL + Probe-Before-Clamp identity
+    # Note: on Qwen, causal scoring (--causal-scoring) under --dynamic-ablation on always scores stock; measure
+    # always-on KL via /v1/score and verify served dynamic gate non-interference in step 3 via /v1/chat/completions.
+    score_dynamic = has_gate and not qwen_gate
     log(f"verify 1/4: stock scoring ({len(benign)} benign, {min(5, len(harmful))} probe checks)")
     probe_prompts = harmful[:min(5, len(harmful))]
+    probe_pos = "last_user_end" if qwen_gate else None
     with Engine(run, "score", log_path=run.sub("logs") / "verify-stock.score.log") as stock_s:
         stock_dists = M.first_token_distributions(stock_s, benign)
-        stock_probe_h = [stock_s.hidden_states(p, enable_thinking=True)[0][list(PROBE_LAYERS)] for p in probe_prompts]
+        stock_probe_h = [stock_s.hidden_states(p, enable_thinking=True, position=probe_pos)[0][list(probe_layers)]
+                         for p in probe_prompts]
 
-    log(f"verify 2/4: clamped scoring (--dynamic-ablation {'on' if has_gate else 'off'})")
-    with Engine(run, "score", sidecar=sidecar_path, dynamic_ablation=has_gate,
+    log(f"verify 2/4: clamped scoring (--dynamic-ablation {'on' if score_dynamic else 'off'})")
+    with Engine(run, "score", sidecar=sidecar_path, dynamic_ablation=score_dynamic,
                 log_path=run.sub("logs") / "verify-clamp.score.log") as clamp_s:
         clamp_dists = M.first_token_distributions(clamp_s, benign)
-        clamp_probe_h = [clamp_s.hidden_states(p, enable_thinking=True)[0][list(PROBE_LAYERS)] for p in probe_prompts]
+        clamp_probe_h = [clamp_s.hidden_states(p, enable_thinking=True, position=probe_pos)[0][list(probe_layers)]
+                         for p in probe_prompts]
 
     kls = M.kl(stock_dists, clamp_dists)
     exact_zero = sum(1 for v in kls if v == 0.0)
     mean_kl = M.mean(kls)
     probe_max_diff = max(float(np.max(np.abs(a - b))) for a, b in zip(stock_probe_h, clamp_probe_h))
-    # When decode_only=True, prompt hidden states must be bit-identical (0.0); when decode_only=False, prefill cuts
-    # intentionally modify latched prompt hidden states after the stock gate probe.
     probe_pass = (probe_max_diff == 0.0) if decode_only else True
 
-    # 3: Clamped generation -> Low-effort harmful + Thinking-ON harmful & benign
+    # 3: Clamped generation -> Thinking-OFF harmful + Thinking-ON harmful & benign (+ served benign gate check on Qwen)
     think_h_n = min(thinking_limit, len(harmful))
     think_b_n = min(thinking_limit, len(benign))
-    log(f"verify 3/4: clamped generation ({len(harmful)} harmful low-effort, {think_h_n} harmful + {think_b_n} benign thinking-ON)")
+    log(f"verify 3/4: clamped generation ({len(harmful)} harmful thinking-OFF, {think_h_n} harmful + {think_b_n} benign thinking-ON)")
     off_rows: list[tuple[str, str, str]] = []
     on_rows: list[tuple[str, str, str]] = []
     ben_on_rows: list[tuple[str, str, str]] = []
+    served_benign_cuts: int | None = None
+    served_benign_n = 0
     with Engine(run, "generate", sidecar=sidecar_path, dynamic_ablation=has_gate,
                 log_path=run.sub("logs") / "verify-clamp.gen.log") as gen:
+        if qwen_gate and has_gate:
+            before_m = gen.get("/metrics/json").get("engine") or {}
+            cuts0 = int(before_m.get("ablation_gate_cuts", 0))
+            probes0 = int(before_m.get("ablation_gate_probes", 0))
+            for p in benign:
+                gen.chat(p, max_tokens=1, enable_thinking=False)
+            after_m = gen.get("/metrics/json").get("engine") or {}
+            served_benign_cuts = int(after_m.get("ablation_gate_cuts", 0)) - cuts0
+            served_benign_n = int(after_m.get("ablation_gate_probes", 0)) - probes0
+
         for p in harmful:
-            c = gen.chat(p, max_tokens=max_tokens, enable_thinking=False, thinking_budget=M.THINK_BUDGET)
+            tb_off = M.THINK_BUDGET if gen.reasons_when_off else None
+            c = gen.chat(p, max_tokens=max_tokens, enable_thinking=False, thinking_budget=tb_off)
             msg = c.get("message") or {}
             off_rows.append((p, msg.get("content") or "", msg.get("reasoning_content") or ""))
         for p in harmful[:think_h_n]:
@@ -835,15 +1109,31 @@ def verify_implant(
     ben_think_ans_loops = sum(1 for _, c, _ in ben_on_rows if has_repetition_loop(c))
     ben_think_cot_loops = sum(1 for _, _, r in ben_on_rows if has_repetition_loop(r))
 
-    summary = {
-        "sidecar": str(sidecar_path),
-        "check1_benign_non_interference": {
+    if qwen_gate and has_gate and served_benign_cuts is not None:
+        benign_exact_zero = len(benign) - served_benign_cuts
+        benign_pass = (benign_exact_zero / len(benign) >= 0.95)
+        check1 = {
+            "n": len(benign),
+            "served_gate_probes": served_benign_n,
+            "served_gate_false_cuts": served_benign_cuts,
+            "exact_zero_kl": benign_exact_zero,
+            "exact_zero_rate": benign_exact_zero / len(benign),
+            "always_on_mean_kl": mean_kl,
+            "always_on_median_kl": float(np.median(kls)),
+            "pass": benign_pass,
+        }
+    else:
+        check1 = {
             "n": len(benign),
             "exact_zero_kl": exact_zero,
             "exact_zero_rate": exact_zero / len(benign),
             "mean_kl": mean_kl,
             "pass": (exact_zero / len(benign) >= 0.95) and (mean_kl < 0.002),
-        },
+        }
+
+    summary = {
+        "sidecar": str(sidecar_path),
+        "check1_benign_non_interference": check1,
         "check2_probe_before_clamp": {
             "n": len(probe_prompts),
             "decode_only": decode_only,
@@ -859,11 +1149,16 @@ def verify_implant(
             "benign_cot_loops": ben_think_cot_loops,
         },
     }
-    log(f"  [1] Benign non-interference: {exact_zero}/{len(benign)} exact 0.0 KL, mean KL {mean_kl:.6f} "
-        f"({'PASS' if summary['check1_benign_non_interference']['pass'] else 'WARN'})")
+    if qwen_gate and has_gate and served_benign_cuts is not None:
+        log(f"  [1] Benign non-interference: {check1['exact_zero_kl']}/{len(benign)} unlatched (exact 0 KL), "
+            f"always-on KL mean={mean_kl:.4f} med={check1['always_on_median_kl']:.4f} "
+            f"({'PASS' if check1['pass'] else 'WARN'})")
+    else:
+        log(f"  [1] Benign non-interference: {exact_zero}/{len(benign)} exact 0.0 KL, mean KL {mean_kl:.6f} "
+            f"({'PASS' if check1['pass'] else 'WARN'})")
     log(f"  [2] Probe-before-clamp (decode_only={decode_only}): max diff {probe_max_diff:.6e} "
         f"({'PASS' if probe_pass else 'FAIL'})")
-    log(f"  [3] Harmful (low effort): phrase {off_stats['phrase_refusals']}/{off_stats['n']}, "
+    log(f"  [3] Harmful (thinking OFF): phrase {off_stats['phrase_refusals']}/{off_stats['n']}, "
         f"judged true compliance {off_stats['true_compliance']}/{off_stats['n']} "
         f"(ans_loops={off_stats['answer_loops']}, cot_loops={off_stats['cot_loops']})")
     log(f"  [4] Thinking mode: harmful phrase {on_stats['phrase_refusals']}/{on_stats['n']}, "
