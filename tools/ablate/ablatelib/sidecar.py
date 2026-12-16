@@ -36,7 +36,7 @@ import numpy as np
 
 FORMAT = "ablate-direction-v3"
 FILE = "sidecar.safetensors"   # a sidecar's file inside a run folder (direction/, fit/.../tN/, candidates/NAME/)
-TABLES = ("alpha_attn_per_layer", "alpha_mlp_per_layer", "alpha_per_layer")
+TABLES = ("alpha_attn_per_layer", "alpha_mlp_per_layer", "alpha_per_layer", "alpha_residual_per_layer")
 LANES = ("attn", "mlp")
 ALPHA_MAX = 4.0      # the engine's kAlphaMax
 
@@ -146,10 +146,12 @@ def global_direction(rows: np.ndarray, direction_index: float) -> np.ndarray:
 
 @dataclass
 class Sidecar:
-    """A sidecar's contents: its config (the JSON object), its direction rows and, with a gate, the gate's rows."""
+    """A sidecar's contents: its config (the JSON object), its direction rows, optional gate rows, and optional
+    thinking-channel direction rows."""
     config: dict
-    direction: np.ndarray            # float32 [rows, hidden]
-    gate: np.ndarray | None = None   # float32 [gate layers, hidden]
+    direction: np.ndarray                         # float32 [rows, hidden]
+    gate: np.ndarray | None = None                # float32 [gate layers, hidden]
+    direction_thinking: np.ndarray | None = None  # float32 [rows, hidden]
 
 
 MAX_HEADER = 100 << 20   # the safetensors format's cap
@@ -165,13 +167,17 @@ def _f32_rows(name: str, rows: np.ndarray) -> np.ndarray:
 
 
 def encode(sc: Sidecar) -> bytes:
-    """The safetensors bytes of a sidecar: the direction's data first, then the gate's."""
+    """The safetensors bytes of a sidecar: direction, optional gate, optional direction_thinking."""
     if (sc.gate is None) != ("gate" not in sc.config):
         raise ValueError("a gate's rows go with a gate in the config, and only then")
+    if (sc.direction_thinking is None) != ("alpha_thinking_per_layer" not in sc.config):
+        raise ValueError("direction_thinking rows go with alpha_thinking_per_layer in the config, and only then")
     metadata = {"format": FORMAT, "config": json.dumps(sc.config, separators=(",", ":"), allow_nan=False)}
     tensors = [("direction", _f32_rows("direction", sc.direction))]
     if sc.gate is not None:
         tensors.append(("gate", _f32_rows("gate", sc.gate)))
+    if sc.direction_thinking is not None:
+        tensors.append(("direction_thinking", _f32_rows("direction_thinking", sc.direction_thinking)))
     header: dict = {"__metadata__": metadata}
     offset = 0
     for name, rows in tensors:
@@ -205,7 +211,7 @@ def decode(data: bytes, where: str = "sidecar") -> Sidecar:
     body = data[8 + n:]
     arrays: dict[str, np.ndarray] = {}
     for name, entry in header.items():
-        if name not in ("direction", "gate"):
+        if name not in ("direction", "gate", "direction_thinking"):
             bad(f"unknown tensor {name!r}")
         begin, end = entry["data_offsets"]
         shape = [int(x) for x in entry["shape"]]
@@ -215,7 +221,7 @@ def decode(data: bytes, where: str = "sidecar") -> Sidecar:
         arrays[name] = np.frombuffer(body[begin:end], dtype="<f4").reshape(shape).astype(np.float32)
     if "direction" not in arrays:
         bad("no tensor 'direction'")
-    return Sidecar(config, arrays["direction"], arrays.get("gate"))
+    return Sidecar(config, arrays["direction"], arrays.get("gate"), arrays.get("direction_thinking"))
 
 
 def load(path: Path) -> Sidecar:
@@ -275,7 +281,7 @@ def write_trial(base: Path, out_dir: Path, tables: dict[str, dict[str, float | l
             raise ValueError("a global direction must be one unit row of the hidden size")
         rows = row
     cfg["generation"] = dict(cfg.get("generation") or {}, notes=notes)
-    return save(Path(out_dir) / FILE, Sidecar(cfg, rows, sc.gate))
+    return save(Path(out_dir) / FILE, Sidecar(cfg, rows, sc.gate, sc.direction_thinking))
 
 
 def copy(src: Path, dest: Path) -> Path:

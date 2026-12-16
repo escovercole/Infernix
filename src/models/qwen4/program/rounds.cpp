@@ -215,6 +215,7 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
         apply_vram_target(false);
         lane.replay = false;
         lane.phase  = Phase::Decode;
+        sync_lane_ablation_decode(lane, index);
         out.timing.submit_host_ns = elapsed_ns(start);
         lane.prefill_ns += out.timing.submit_host_ns;
         return out;
@@ -586,6 +587,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         // becomes the next decode input.
         const auto forced_at = static_cast<std::uint32_t>(lane.history.size());
         lane.history.insert(lane.history.end(), forced.begin(), forced.end());
+        sync_lane_ablation_decode(lane, index);
         for (std::uint32_t i = 0; i < stride; ++i) { lane.forced.push_back(forced_at + i); } // never counted
         record_generated_split(lane, forced_at, stride, splits[row]);
         if (lane.proposer) {
@@ -676,6 +678,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
         }
         if (lane.proposer) { lane.proposer->append(pending_tokens_[row]); }
         if (lane.phase == Phase::Prefill) { lane.phase = Phase::Decode; }
+        sync_lane_ablation_decode(lane, index);
         if (d.terminal) {
             lane.phase                = Phase::Finishable;
             out.rows[row].disposition = runtime::CommitDisposition::Finishable;

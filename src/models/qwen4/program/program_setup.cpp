@@ -230,6 +230,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     if (o.ablation_gate != nullptr) {
         d.gate_probe = o.causal_scoring ? 0 : align(2ULL * c.hidden_size * c.stored_layers() * kGateProbeColumns); // a row a stored layer
         d.gate_lanes = align(static_cast<std::size_t>(lanes));
+    } else if (o.ablation_thinking) {
+        d.gate_lanes = align(static_cast<std::size_t>(lanes));
     }
 
     // The workspace arena (the forward pass, sampling, draft acceptance and the drafter) covers

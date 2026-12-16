@@ -142,6 +142,40 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             call.lane.push_back(0);
             call.position.push_back(static_cast<std::int32_t>(at + i));
         }
+        if (use_col_mode_) {
+            call.cut_mode.assign(chunk, 0);
+            const bool active = gate_ == nullptr || score_cut_;
+            if (active) {
+                const bool track_thinking = p_.ablate && p_.ablate->has_thinking && o_.gate_think_start_token >= 0 &&
+                                            o_.gate_end_token >= 0;
+                bool thinking = false;
+                if (track_thinking) {
+                    const std::uint32_t limit = std::min(at, n);
+                    for (std::uint32_t p = 0; p < limit; ++p) {
+                        if (tokens[p] == o_.gate_think_start_token) {
+                            thinking = true;
+                        } else if (tokens[p] == o_.gate_end_token) {
+                            thinking = false;
+                        }
+                    }
+                }
+                for (std::uint32_t i = 0; i < chunk; ++i) {
+                    const std::uint32_t pos = at + i;
+                    if (track_thinking) {
+                        if (tokens[pos] == o_.gate_think_start_token) {
+                            thinking = true;
+                        } else if (tokens[pos] == o_.gate_end_token) {
+                            thinking = false;
+                        }
+                    }
+                    if (pos < first_target) {
+                        call.cut_mode[i] = decode_only_ ? 0U : 1U;
+                    } else {
+                        call.cut_mode[i] = (track_thinking && thinking) ? 2U : 1U;
+                    }
+                }
+            }
+        }
         upload(call);
         // Positions at + i predict token at + i + 1; scored from first_target - 1 on.
         const std::int32_t from = at + chunk <= first_target - 1
@@ -164,7 +198,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             }
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
             check_moe_error();
-            const double score = gate_score(gate_row(0));
+            const double score = gate_score(gate_row(0), options.prompt_thinking);
             if (std::isfinite(score)) {
                 gate_max = std::max(gate_max, score);
             } else {
@@ -172,14 +206,17 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             }
             gate_trigger = static_cast<std::uint32_t>(gate_next);
             ++gate_next;
-            if (gate_max >= gate_->threshold(options.prompt_thinking)) { // one turn's is enough
-                forward_.clear_hidden_capture();
-                score_cut_  = true;
-                window_done = false;
-                gate_stock  = at + chunk;
-                break;
+            if (gate_->triggered(gate_max, options.prompt_thinking)) { // one turn's is enough
+                score_cut_ = true;
+                if (!decode_only_) {
+                    forward_.clear_hidden_capture();
+                    window_done = false;
+                    gate_stock  = at + chunk;
+                    break;
+                }
+            } else {
+                gate_trigger = std::nullopt;
             }
-            gate_trigger = std::nullopt;
         }
         if (capture_hidden) {
             forward_.clear_hidden_capture();
@@ -222,7 +259,8 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         out.ablation_gate = AblationGateDecision{
             .score = std::isfinite(gate_max) ? gate_max : std::numeric_limits<double>::quiet_NaN(),
             .threshold = gate_->threshold(options.prompt_thinking), .cut = score_cut_,
-            .cut_prefill_tokens = score_cut_ ? n - 1 : 0U, .stock_prefill_tokens = score_cut_ ? gate_stock : 0U,
+            .cut_prefill_tokens = (score_cut_ && !decode_only_) ? n - 1 : 0U,
+            .stock_prefill_tokens = (score_cut_ && !decode_only_) ? gate_stock : 0U,
             .turn = score_cut_ ? gate_trigger : std::nullopt};
     }
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));

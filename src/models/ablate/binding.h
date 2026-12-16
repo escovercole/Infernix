@@ -25,9 +25,11 @@ struct AblateSidecarBinding {
     // The startup log's warning when the sidecar names another artifact than `loaded` as the one it was fitted on (it
     // loads, as the geometry matches, but was not measured there); empty when it names none or this one.
     [[nodiscard]] std::string artifact_mismatch(const artifact::ArtifactId& loaded) const;
-    // The device bytes the direction takes (prepare_ablate's copy): what a plan counts before anything is allocated.
+    // The device bytes the direction(s) take (prepare_ablate's copy): what a plan counts before anything is allocated.
     [[nodiscard]] std::uint64_t device_bytes() const noexcept {
-        return static_cast<std::uint64_t>(sidecar.d_host.size()) * sizeof(float);
+        return (static_cast<std::uint64_t>(sidecar.d_host.size()) +
+                static_cast<std::uint64_t>(sidecar.d_thinking_host.size())) *
+               sizeof(float);
     }
 };
 

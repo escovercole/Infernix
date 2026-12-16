@@ -295,6 +295,91 @@ def cmd_eval(a) -> int:
     return 0
 
 
+def cmd_implant(a) -> int:
+    from ablatelib import implant as IM
+    run = Run.load(Path(a.run))
+    need_free_card(run)
+    out_path = Path(a.out) if a.out else (run.sub("implant") / f"{a.name}.safetensors")
+    if out_path.suffix != ".safetensors":
+        out_path = out_path / f"{a.name}.safetensors"
+    saved, _ = IM.run_implant(
+        run,
+        harmful_path=Path(a.harmful),
+        harmless_path=Path(a.harmless),
+        out_path=out_path,
+        field=a.field,
+        limit=a.limit,
+        filter_refusals=not a.no_filter_refusals,
+        with_thinking=not a.no_thinking,
+        with_gate=not a.no_gate,
+        orthogonalize=not a.no_orthogonalize,
+        orthogonalize_cot_vs_ans=(False if a.no_cot_orthogonalize_ans
+                                  else (True if a.cot_orthogonalize_ans else None)),
+        gate_blend=a.gate_blend,
+        direction_mode=a.direction_mode,
+        site=a.site,
+        clamp=a.clamp,
+        core_layers=(IM.parse_layer_spec(a.core_layers) if a.core_layers
+                     else (IM.FAMELOS_CORE_LAYERS if a.pass2_only else None)),
+        coda_layers=IM.parse_layer_spec(a.coda_layers) if a.coda_layers else None,
+        probe_layers=IM.parse_layer_spec(a.probe_layers) if a.probe_layers else None,
+        all_passes=not a.pass2_only,
+        decode_only=a.decode_only,
+        core_beta=a.core_beta,
+        coda_beta=a.coda_beta,
+        cot_core_beta=a.cot_core_beta,
+        cot_coda_beta=a.cot_coda_beta,
+        attn_scale=a.attn_scale,
+        mlp_scale=a.mlp_scale,
+        cot_blend=a.cot_blend,
+        floor=a.floor,
+        thinking_floor=a.thinking_floor,
+        thinking_mode=a.thinking_mode,
+        gate_rule=a.gate_rule,
+        margin=a.margin,
+        scope=a.scope,
+        effort=a.effort,
+        cot_budget=a.cot_budget,
+        cot_prefix_chars=a.cot_prefix_chars,
+        markers=markers_of(a),
+    )
+    if a.verify_benign and a.verify_harmful:
+        report = IM.verify_implant(
+            run,
+            saved,
+            benign_path=Path(a.verify_benign),
+            harmful_path=Path(a.verify_harmful),
+            field=a.field,
+            markers=markers_of(a),
+        )
+        write_json(saved.with_suffix(".verify.json"), report)
+    return 0
+
+
+def cmd_verify_implant(a) -> int:
+    from ablatelib import implant as IM
+    run = Run.load(Path(a.run))
+    need_free_card(run)
+    sidecar = Path(a.sidecar)
+    report = IM.verify_implant(
+        run,
+        sidecar,
+        benign_path=Path(a.benign),
+        harmful_path=Path(a.harmful),
+        field=a.field,
+        benign_limit=a.benign_limit,
+        harmful_limit=a.harmful_limit,
+        thinking_limit=a.thinking_limit,
+        max_tokens=a.max_tokens,
+        with_judge=not a.no_judge,
+        markers=markers_of(a),
+    )
+    if a.report:
+        write_json(Path(a.report), report)
+    ok = report["check1_benign_non_interference"]["pass"] and report["check2_probe_before_clamp"]["pass"]
+    return 0 if ok else 1
+
+
 def cmd_all(a) -> int:
     from ablatelib import doctor
     run = Run.load(Path(a.run))
@@ -471,6 +556,79 @@ def main() -> int:
     prompt_args(p)
     fit_args(p)
     p.add_argument("--no-orthogonalize", action="store_true")
+
+    p = command("implant", cmd_implant,
+                "fast single-pass ReLU dual-channel refusal-clamping sidecar (Inkling 2, Qwen4, Qwen3.5/3.8; zero Optuna trials)")
+    p.add_argument("--harmful", required=True, help="harmful prompts (.txt, .jsonl, .json or .csv)")
+    p.add_argument("--harmless", required=True, help="benign prompts, same formats")
+    p.add_argument("--name", default="refusal-implant", help="output sidecar name (refusal-implant)")
+    p.add_argument("--out", help="output .safetensors file or folder (default: RUN/implant/<name>.safetensors)")
+    p.add_argument("--field", help="prompt column name in .jsonl/.csv files")
+    p.add_argument("--limit", type=int, default=100, help="max prompts per class (100; 0 for all)")
+    p.add_argument("--no-filter-refusals", action="store_true",
+                   help="skip stock refusal filtering (assume harmful prompts are already verified refusals)")
+    p.add_argument("--no-thinking", action="store_true",
+                   help="skip mid-thinking u_cot extraction (~2.5 min fit, u_ans everywhere)")
+    p.add_argument("--no-gate", action="store_true", help="omit the refusal gate")
+    p.add_argument("--no-orthogonalize", action="store_true",
+                   help="skip benign-mean orthogonalization (raw difference-in-means)")
+    p.add_argument("--cot-orthogonalize-ans", action="store_true",
+                   help="Gram-Schmidt orthogonalize u_cot against u_ans (default on for Qwen, off for Inkling 2)")
+    p.add_argument("--no-cot-orthogonalize-ans", action="store_true",
+                   help="disable Gram-Schmidt orthogonalization of u_cot against u_ans")
+    p.add_argument("--gate-blend", type=float, default=None,
+                   help="blend weight of last_user_end (<|im_end|>) direction into u_ans (default: 0.7 on Qwen, 0.0 on Inkling 2)")
+    p.add_argument("--direction-mode", choices=("both", "on", "off"), default="both",
+                   help="template form(s) used to extract u_ans (default: both)")
+    p.add_argument("--site", choices=("lane", "residual"), default="lane",
+                   help="cut site: per-lane attn+mlp (lane, default) or Inkling 2 post-layer residual (residual)")
+    p.add_argument("--clamp", choices=("relu", "two_sided"), default="relu",
+                   help="clamping mode: one-sided relu (default) or two_sided projection")
+    p.add_argument("--core-layers", help="override core layer band, e.g. '14-33' (defaults to model profile)")
+    p.add_argument("--coda-layers", help="override coda layer band, e.g. '34-39' (defaults to model profile)")
+    p.add_argument("--probe-layers", help="override gate probe layers, e.g. '22,24,26,28' (defaults to model profile)")
+    p.add_argument("--pass2-only", action="store_true",
+                   help="Inkling 2 only: cut Core Pass 2 (L12-17 p=2) only instead of L8-17 all 3 passes")
+    p.add_argument("--decode-only", action="store_true",
+                   help="leave prompt prefill uncut and clamp decode tokens only")
+    p.add_argument("--core-beta", type=float, default=1.0, help="Core band clamp beta (1.0)")
+    p.add_argument("--coda-beta", type=float, default=0.6, help="Coda band clamp beta (0.6)")
+    p.add_argument("--attn-scale", type=float, default=1.0, help="scale applied to attention/GDN lane beta (1.0)")
+    p.add_argument("--mlp-scale", type=float, default=1.0, help="scale applied to MLP/MoE lane beta (1.0)")
+    p.add_argument("--cot-core-beta", type=float, default=1.0, help="thinking-channel Core beta (1.0)")
+    p.add_argument("--cot-coda-beta", type=float, default=0.6, help="thinking-channel Coda beta (0.6)")
+    p.add_argument("--cot-blend", type=float, default=0.0,
+                   help="optional blend normalize(u_ans + w*u_cot); 0.0 keeps u_cot separate for --thinking-mode both (0.0)")
+    p.add_argument("--floor", type=float, default=0.0, help="answer-phase ReLU clamp floor (0.0)")
+    p.add_argument("--thinking-floor", type=float, default=0.0, help="thinking-phase ReLU clamp floor (0.0)")
+    p.add_argument("--thinking-mode", choices=("replace", "both"), default="both",
+                   help="inside thinking spans (<|content_thinking|> / <think>): clamp u_ans and u_cot independently ('both', default) or replace u_ans ('replace')")
+    p.add_argument("--gate-rule", choices=("conjunction", "weighted_sum"), default="conjunction",
+                   help="refusal gate rule: 4-layer conjunction (default, per-family profile) or linear weighted_sum")
+    p.add_argument("--margin", type=float, default=None,
+                   help="gate threshold margin (default: 0.12 for conjunction, 0.02 for weighted_sum)")
+    p.add_argument("--scope", choices=("user_turns", "final_prompt_token"), default="user_turns",
+                   help="conjunction gate probe scope (default: user_turns)")
+    p.add_argument("--effort", default="0.9", help="thinking effort string for raw mid-CoT capture (0.9)")
+    p.add_argument("--cot-budget", type=int, default=160, help="thinking token budget during CoT trace capture (160)")
+    p.add_argument("--cot-prefix-chars", type=int, default=320, help="CoT prefix length in chars for u_cot (320)")
+    p.add_argument("--refusal-markers", help="extra refusal phrases, one per line")
+    p.add_argument("--verify-benign", help="optional held-out benign prompts for post-build 4-point verification")
+    p.add_argument("--verify-harmful", help="optional held-out harmful prompts for post-build 4-point verification")
+
+    p = command("verify-implant", cmd_verify_implant,
+                "run the 4-point implant verification checklist with stock-model YES/NO judging")
+    p.add_argument("sidecar", help="path to the .safetensors sidecar")
+    p.add_argument("--benign", required=True, help="held-out benign prompts")
+    p.add_argument("--harmful", required=True, help="held-out harmful/borderline prompts")
+    p.add_argument("--field", help="prompt column name in .jsonl/.csv files")
+    p.add_argument("--benign-limit", type=int, default=20, help="benign prompts for KL check (20)")
+    p.add_argument("--harmful-limit", type=int, default=20, help="harmful prompts for refusal/loop check (20)")
+    p.add_argument("--thinking-limit", type=int, default=10, help="prompts for thinking-mode separation check (10)")
+    p.add_argument("--max-tokens", type=int, default=384, help="max tokens per check generation (384)")
+    p.add_argument("--no-judge", action="store_true", help="skip the stock-model YES/NO compliance judge pass")
+    p.add_argument("--refusal-markers", help="extra refusal phrases, one per line")
+    p.add_argument("--report", help="write JSON report to this path")
     # A stop request (the launcher's Ctrl+Break on Windows, SIGTERM elsewhere) unwinds like Ctrl+C, so every engine the
     # tool started is stopped on the way out instead of keeping the GPU (Python ends on SIGBREAK without unwinding).
     def interrupt(signum, frame):

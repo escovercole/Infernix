@@ -89,6 +89,7 @@ A sidecar is one [safetensors](https://huggingface.co/docs/safetensors) file, `N
 | metadata `config` | one JSON object, as text: the cut's fields below |
 | tensor `direction` | F32 `[1, hidden]` (one row for every layer) or `[num_hidden_layers, hidden]` (one row a layer). `hidden` is the model's hidden size: 5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B |
 | tensor `gate` | F32 `[gate layers, hidden]`: the gate's rows, one unit row a gate layer, used as stored; present exactly when the config has a `gate` |
+| tensor `direction_thinking` | optional (Inkling 2, Qwen4, Qwen3.5): F32 `[1, hidden]` or `[num_hidden_layers, hidden]`, unit refusal direction active inside thinking spans (`<\|content_thinking\|>` on Inkling 2, `<think>` on Qwen4 and Qwen3.5); present exactly when the config has `alpha_thinking_per_layer` |
 
 The config's fields:
 
@@ -96,10 +97,18 @@ The config's fields:
 |---|---|
 | `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4]; a layer missing from a table is not cut. On a layer the model runs more than once (Inkling 2's core, layers 6-17) a value may instead be a list of one alpha a pass, in pass order; a number cuts every pass with it |
 | `alpha_per_layer` | one table for both lanes, instead of the two |
+| `alpha_residual_per_layer` | optional (Inkling 2 only): post-layer residual betas (`h = bf16(cand + m)` after the layer's MLP tail), mutually exclusive with the lane tables above |
+| `alpha_thinking_per_layer` | optional (Inkling 2, Qwen4, Qwen3.5): betas for thinking spans (`<\|content_thinking\|>`/`<\|end_message\|>` on Inkling 2, `<think>`/`</think>` on Qwen4 and Qwen3.5) using `direction_thinking` |
+| `thinking_mode` | optional (Inkling 2, Qwen4, Qwen3.5; requires `alpha_thinking_per_layer`): `"replace"` (default: thinking tokens clamp `direction_thinking` only) or `"both"` (thinking tokens apply `direction` and `direction_thinking` sequentially as two independent clamps) |
+| `clamp` | optional (Inkling 2, Qwen4, Qwen3.5): `"two_sided"` (default) or `"relu"` (`if dot(h, d) > floor: h -= alpha * (dot(h, d) - floor) * d`, leaving columns with `dot <= floor` bit-exact) |
+| `floor`, `thinking_floor` | optional (Inkling 2, Qwen4, Qwen3.5): finite FP32 ReLU floors for the answer and thinking channels (default `0.0`) |
+| `decode_only` | optional (Inkling 2, Qwen4, Qwen3.5): boolean (default `false`); when `true`, prefill runs stock (zero double-prefill rewind, shared stock prefix cache) and clamping begins on decode |
 | `generation` | required: `generation.source` says what produced the direction; `seed` and `notes` are optional strings, `fitted_under` an optional record of the fit's setup. The engine logs `source` and `notes` and does not interpret them |
 | `artifact_id` | optional: the 32-hex-digit id of the artifact the direction was fitted on. A start on another artifact logs a warning (the sidecar loads, as the geometry matches, but was not measured there) |
-| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (the layers whose outputs the gate reads, ascending), `weights` (one a layer), `thresholds` (`{"off": ..., "on": ...}`: thinking off, the template's lowest effort, and every other effort) and `calibration` (how the thresholds were chosen; the startup log names it). Its rows are the tensor `gate` |
+| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (ascending), `rule` (`"weighted_sum"`, default, with `weights` and `thresholds`, or `"conjunction"` with `layer_thresholds`: `{"off": [...], "on": [...]}` firing when `min_i(dot_i - t_i) > 0`), `scope` (`"user_turns"`, default, or `"final_prompt_token"`) and `calibration`. Its rows are the tensor `gate` |
 | `gate_fit` | optional, only beside a `gate`: tools/ablate's record of the gate's fit (its calibration scores and inputs). The engine does not read it |
+
+`alpha_residual_per_layer` is Inkling 2 only; the remaining extended fields (`alpha_thinking_per_layer`, `thinking_mode`, `clamp: "relu"`, non-zero `floor`/`thinking_floor`, `decode_only: true`, `gate.rule: "conjunction"`, `gate.scope: "final_prompt_token"`) are supported on Inkling 2, Qwen4 (Qwen4-35B-A3B, Qwen3.8-Flash-Next), and Qwen3.5 (Qwen3.8-27B), and are refused at load on any unsupported architecture rather than silently ignored.
 
 Everything is checked at load; anything malformed fails the start, naming the problem, rather than serving uncut. Any
 other metadata key, config key or tensor is refused, so a misspelt table cannot load as a lane left uncut. Rows a cut

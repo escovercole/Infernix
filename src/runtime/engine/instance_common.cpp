@@ -131,11 +131,21 @@ void report_ablate_sidecar(const EngineOptions& options, const models::AblateSid
 }
 
 void report_ablation_gate(const EngineOptions& options, const artifact::AblateSidecar::Gate& gate) {
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu "
-                       "layer(s), at the end of one of its user messages) reaches %.6g with thinking off or %.6g on, "
-                       "and then with the sidecar's cut (its conversation's later requests too)",
-                       gate.layers.size(), gate.threshold_off, gate.threshold_on);
+    const char* where = gate.scope == artifact::AblateSidecar::GateScope::FinalPromptToken
+                            ? "at the final prompt token"
+                            : "at the end of one of its user messages";
+    if (gate.rule == artifact::AblateSidecar::GateRule::Conjunction) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "--dynamic-ablation on: each request runs on the stock model unless all %zu gate layer(s) "
+                           "(%s) exceed their calibrated thresholds",
+                           gate.layers.size(), where);
+    } else {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu "
+                           "layer(s), %s) reaches %.6g with thinking off or %.6g on, "
+                           "and then with the sidecar's cut (its conversation's later requests too)",
+                           gate.layers.size(), where, gate.threshold_off, gate.threshold_on);
+    }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "--dynamic-ablation gate calibration: %s",
                        gate.calibration.c_str());
 }

@@ -438,7 +438,7 @@ public:
     std::optional<models::AblateParameters> ablate;
     std::uint64_t planned_ablate_bytes = 0;
     [[nodiscard]] std::uint64_t ablate_bytes() const noexcept {
-        return (ablate ? ablate->direction.bytes : 0) + planned_ablate_bytes;
+        return (ablate ? ablate->device_bytes() : 0) + planned_ablate_bytes;
     }
     // The adapters' device bytes beside the weights' arena (MemorySummary::adapter_bytes): a LoRA adapter's factors and
     // an ablation sidecar's direction, allocated or planned; allocated_adapter_bytes counts the allocated ones only.
@@ -446,7 +446,7 @@ public:
         return lora_bytes() + ablate_bytes() + loop_storage.bytes + planned_loop_bytes;
     }
     [[nodiscard]] std::uint64_t allocated_adapter_bytes() const noexcept {
-        return lora_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
+        return lora_factors.bytes + (ablate ? ablate->device_bytes() : 0) +
                loop_storage.bytes;
     }
     // A layer's lane cut: inactive without --ablate or where the sidecar leaves the lane uncut.

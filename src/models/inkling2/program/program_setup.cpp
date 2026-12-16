@@ -12,18 +12,31 @@ ProgramImpl::ProgramImpl(const Parameters& parameters, DeviceContext& device, Pr
         } else if (o_.causal_scoring) { // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
             score_hidden_ = DeviceBuffer(static_cast<std::size_t>(c_.num_hidden_layers) * c_.hidden_size * 2);
         }
+        if (p_.ablate) {
+            decode_only_  = p_.ablate->decode_only;
+            use_col_mode_ = p_.ablate->decode_only || p_.ablate->has_thinking;
+            if (p_.ablate->has_thinking && (o_.gate_think_start_token < 0 || o_.gate_end_token < 0)) {
+                throw std::invalid_argument(
+                    "Inkling 2: thinking-channel clamping needs <|content_thinking|> and <|end_message|> token ids");
+            }
+            if (use_col_mode_) { forward_.set_column_cut_mode(true); }
+        }
         if (o_.dynamic_ablation) {
             // The gate's one byte a lane (ResidualCut::lane_on), every lane stock until a probe cuts it, and the probe's
             // pinned rows ([lanes][H] BF16) the host scores.
             const auto* ablate = p_.model.ablate();
             if (o_.lossless || ablate == nullptr || !ablate->sidecar.gate || !p_.ablate || o_.gate_end_token < 0 ||
-o_.gate_user_token < 0) {
-throw std::invalid_argument("Inkling 2: --dynamic-ablation on needs --ablate with a gated sidecar, off "
-                            "the lossless route");
+                o_.gate_user_token < 0) {
+                throw std::invalid_argument("Inkling 2: --dynamic-ablation on needs --ablate with a gated sidecar, off "
+                                            "the lossless route");
             }
             gate_ = &*ablate->sidecar.gate;
-            if (gate_->direction.size() != gate_->layers.size() * c_.hidden_size || gate_->weights.size() != gate_->layers.size()) {
-throw std::logic_error("Inkling 2: the gate's rows");
+            const bool weights_ok = gate_->rule == artifact::AblateSidecar::GateRule::Conjunction
+                                        ? (gate_->layer_thresholds_off.size() == gate_->layers.size() &&
+                                           gate_->layer_thresholds_on.size() == gate_->layers.size())
+                                        : (gate_->weights.size() == gate_->layers.size());
+            if (gate_->direction.size() != gate_->layers.size() * c_.hidden_size || !weights_ok) {
+                throw std::logic_error("Inkling 2: the gate's rows");
             }
             gate_mask_ = DeviceBuffer(align_256(lanes_.size()));
             gate_mask_.fill(0);

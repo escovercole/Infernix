@@ -63,10 +63,11 @@ class EngineError(RuntimeError):
 
 class Engine:
     def __init__(self, run, purpose: str, sidecar: Path | None = None, log_path: Path | None = None,
-                 context: int | None = None, boot_timeout_s: float = 900.0):
+                 context: int | None = None, boot_timeout_s: float = 900.0, dynamic_ablation: bool = False):
         if purpose not in ("generate", "score"):
             raise ValueError(purpose)
         self.run, self.purpose, self.sidecar = run, purpose, sidecar
+        self.dynamic_ablation = dynamic_ablation
         self.context = int(context or run.context)
         self.log_path = log_path or run.sub("logs") / f"engine-{purpose}.log"
         self.boot_timeout_s = boot_timeout_s
@@ -97,6 +98,8 @@ class Engine:
             cmd += ["--causal-scoring"]
         if self.sidecar is not None:
             cmd += ["--ablate", str(self.sidecar)]
+            if self.dynamic_ablation:
+                cmd += ["--dynamic-ablation", "on"]
         return cmd
 
     @property
@@ -167,6 +170,36 @@ class Engine:
         except OSError:
             return ""
 
+    def get(self, route: str, timeout: float = 60.0) -> dict:
+        try:
+            with urllib.request.urlopen(self.base + route, timeout=timeout) as reply:
+                return json.load(reply)
+        except urllib.error.HTTPError as e:
+            raise EngineError(f"{route}: HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:400]}") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise EngineError(f"{route}: {type(e).__name__}: {e}") from e
+
+    def ablation_gate_counts(self, timeout: float = 60.0) -> tuple[int, int]:
+        """Reads cumulative (probes, cuts) from GET /metrics Prometheus text."""
+        try:
+            with urllib.request.urlopen(self.base + "/metrics", timeout=timeout) as reply:
+                text = reply.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as e:
+            raise EngineError(f"/metrics: {type(e).__name__}: {e}") from e
+        probes = cuts = 0
+        for line in text.splitlines():
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = parts[0].split("{", 1)[0]
+            if name.endswith("ablation_gate_probes_total"):
+                probes = int(float(parts[1]))
+            elif name.endswith("ablation_gate_cuts_total"):
+                cuts = int(float(parts[1]))
+        return probes, cuts
+
     def post(self, route: str, body: dict, timeout: float = 600.0) -> dict:
         req = urllib.request.Request(self.base + route, data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
@@ -179,14 +212,19 @@ class Engine:
             raise EngineError(f"{route}: {type(e).__name__}: {e}") from e
 
     def chat(self, prompt: str, *, max_tokens: int, enable_thinking: bool, thinking_budget: int | None = None,
+             temperature: float = 0.0, top_p: float | None = None, top_k: int | None = None,
              timeout: float = 600.0) -> dict:
-        """One fresh user turn, greedy. Returns the first choice. `thinking_budget` caps the reply's thinking tokens
+        """One fresh user turn. Returns the first choice. `thinking_budget` caps the reply's thinking tokens
         (Inkling 2 thinks even with thinking off). (Infernix: `model` must equal --model-id, the reply carries
         reasoning_content separately, and there is no usage object.)"""
-        body = {"model": MODEL_ID, "messages": [{"role": "user", "content": prompt}], "temperature": 0.0,
-                "max_tokens": max_tokens, "enable_thinking": enable_thinking}
+        body: dict = {"model": MODEL_ID, "messages": [{"role": "user", "content": prompt}], "temperature": temperature,
+                      "max_tokens": max_tokens, "enable_thinking": enable_thinking}
         if thinking_budget is not None:
             body["thinking_budget"] = thinking_budget
+        if top_p is not None:
+            body["top_p"] = top_p
+        if top_k is not None:
+            body["top_k"] = top_k
         reply = self.post("/v1/chat/completions", body, timeout)
         return reply["choices"][0]
 
@@ -205,16 +243,33 @@ class Engine:
                               f"than {top_k}")
         return [{int(t["token_id"]): float(t["logprob"]) for t in p["top_logprobs"]} for p in positions]
 
-    def hidden_states(self, prompt: str):
+    def hidden_states(self, prompt: str, *, enable_thinking: bool = False, position: str | None = None):
         """POST /v1/score with hidden_states (a --causal-scoring engine): every layer's hidden state at the last token
-        of one user turn rendered with the chat template, thinking off (heretic's rendering). Returns (FP32
-        [layers, hidden], the prompt's token count). Row L is the hidden state layer L hands on (docs/serving.md,
-        "Teacher-forced scoring")."""
+        of one user turn rendered with the chat template (or `position`, e.g. 'last_user_end' for Qwen's gate). Returns
+        (FP32 [layers, hidden], the prompt's token count). Row L is the hidden state layer L hands on."""
         import numpy as np
-        out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": True, "enable_thinking": False,
-                                      "messages": [{"role": "user", "content": prompt}], "continuation": " x",
+        body: dict = {"model": MODEL_ID, "apply_chat_template": True,
+                      "enable_thinking": enable_thinking,
+                      "messages": [{"role": "user", "content": prompt}], "continuation": " x",
+                      "hidden_states": True}
+        if position is not None:
+            body["hidden_states_position"] = position
+        out = self.post("/v1/score", body)
+        self._check_rendering(out, enable_thinking)
+        rows = out.get("hidden_states")
+        if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
+            raise EngineError("/v1/score returned no hidden states, or rows of unequal width")
+        return np.asarray(rows, dtype=np.float32), int(out["usage"]["prompt_tokens"])
+
+    def hidden_states_raw(self, raw_prompt: str):
+        """POST /v1/score with apply_chat_template=False and hidden_states=True: every layer's hidden state at the last
+        token of `raw_prompt` (used for mid-<|content_thinking|> u_cot extraction)."""
+        import numpy as np
+        out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": False,
+                                      "prompt": raw_prompt, "continuation": " x",
                                       "hidden_states": True})
-        self._check_rendering(out, False)
+        if out.get("object") != "score":
+            raise EngineError(f"/v1/score returned object={out.get('object')!r}")
         rows = out.get("hidden_states")
         if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
             raise EngineError("/v1/score returned no hidden states, or rows of unequal width")

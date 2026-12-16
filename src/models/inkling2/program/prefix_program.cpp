@@ -218,8 +218,8 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
     const std::uint32_t k = F / pc::kBlockTokens;
     if (p.path.size() < k) { return; } // its blocks are not all published (cannot happen past publish_prefill)
     // --dynamic-ablation: a snapshot within the first block is keyed by its tokens alone (no block key carries the
-    // cut's tag), so a Cut request takes none: a stock request could bind it.
-    if (k == 0 && lane.gate == Lane::Gate::Cut) { return; }
+    // cut's tag), so a Cut request takes none when prefill is cut: a stock request could bind it.
+    if (k == 0 && lane.gate == Lane::Gate::Cut && !decode_only_) { return; }
     prefix::PrefixCache::Capture c;
     c.id       = ++capture_ids_;
     c.anchor   = k > 0 ? p.path[k - 1] : pc::NodeRef{};

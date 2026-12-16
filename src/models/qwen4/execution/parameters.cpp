@@ -626,9 +626,9 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
         std::vector<AblateVisit> visits;
         visits.reserve(c.loop->visits.size());
         for (const LoopVisit& visit : c.loop->visits) { visits.push_back({.layer = visit.layer, .pass = visit.pass}); }
-        ablate = prepare_ablate(source.ablate(), c.stored_layers(), c.hidden_size, visits); // nullopt without --ablate
+        ablate = prepare_ablate(source.ablate(), c.stored_layers(), c.hidden_size, visits, true, false); // nullopt without --ablate
     } else {
-        ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+        ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size, {}, true, false); // nullopt without --ablate
     }
     // A --lora adapter's updates name the stored layers: set before the loop copies each stored layer to its visits.
     prepare_lora();

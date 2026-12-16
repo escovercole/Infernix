@@ -93,6 +93,21 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 `direction/`, `fit/<study>/` (the study ledger and one directory per trial), `candidates/`, `grade/`, `eval/`,
 `export/`, `logs/`, `expert.state`, `engines/` (one file per engine running) and, from `auto`, `progress.json`.
 
+## Fast single-pass implant (no Optuna search)
+
+For **Inkling 2 Mini**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, and **Qwen3.8-27B**, `ablate.py implant` builds a one-sided ReLU `LaneWrite` (`alpha_per_layer`) clamping sidecar strictly capped at **`β ≤ 1.0`** (`Core 1.0 / Coda 0.6`) with simultaneous independent thinking-channel clamping (`thinking_mode: "both"`, `u_ans` + `u_cot` inside `<|content_thinking|>` on Inkling 2 or `<think>` on Qwen) and a 4-layer conjunction refusal gate in a single pass with zero Optuna trials:
+
+```bash
+python tools/ablate/ablate.py implant runs/mine \
+  --harmful prompts/harmbench-pairs/harmful.txt \
+  --harmless prompts/harmbench-pairs/harmless.txt \
+  --name model-implant \
+  --verify-benign prompts/harmbench-pairs/validate-benign.txt \
+  --verify-harmful prompts/harmbench-pairs/validate-harmful.txt
+```
+
+Model-specific layer bands, 4-layer conjunction probe layers, and Qwen-specific defaults (3-point `<|im_end|>` tri-blend `--gate-blend 0.7` and Gram-Schmidt `u_cot ⊥ u_ans` orthogonalization) are selected automatically from the artifact's architecture (`MODEL_PROFILES` in `tools/ablate/ablatelib/implant.py`). Use `ablate.py verify-implant runs/mine PATH.safetensors --benign B --harmful H` to re-run the verification suite (benign non-interference via `/v1/score` or `/metrics`, stock-model YES/NO judged compliance, reply shapes, and separate answer/CoT loop counts) independently. Serve the resulting sidecar with `--ablate PATH.safetensors --dynamic-ablation on`.
+
 ## One command: auto
 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study

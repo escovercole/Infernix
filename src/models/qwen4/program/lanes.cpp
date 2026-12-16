@@ -282,7 +282,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
     lane.constraint_trace.clear();
     lane.ablation = {};
     lane.ablation_base.reset();
-    try { set_lane_cut(index, false); } catch (...) {}
+    try { set_lane_mode(index, 0U); } catch (...) {}
     lane.phase        = Phase::Free;
     lane.state_tokens = 0;
     lane.prefill_end  = 0;

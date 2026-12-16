@@ -1079,8 +1079,9 @@ bool ProgramImpl::prefix_capture(Lane& lane, std::uint32_t index, pc::SnapshotKi
     const std::uint32_t F = lane.state_tokens;
     const std::uint32_t k = F / kBlock;
     if (F == 0 || lane.prefix.path.size() < k) { return true; }
-    // A cut request's state inside its prompt's first block would be keyed by its tokens alone (a stock request's).
-    if (lane.ablation.cut() && F < kBlock) { return true; }
+    // A cut request's state inside its prompt's first block would be keyed by its tokens alone (a stock request's);
+    // under decode_only, prompt prefill is stock while decode past prompt_tokens is cut.
+    if (lane.ablation.cut() && (!ablation_decode_only() || F > lane.prompt_tokens) && F < kBlock) { return true; }
     prefix::PrefixCache::Capture c =
         prefix_capture_at(lane, F, kind, hand_over_tail, lane.mtp_live && lane.mtp_cells == F);
     // A paused request's frontier is its own resume point: its Host image is admitted over any retained

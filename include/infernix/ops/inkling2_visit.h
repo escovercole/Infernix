@@ -136,19 +136,44 @@ struct EntryArgs {
 };
 void visit_entry(const EntryArgs& args, cudaStream_t stream);
 
-// --ablate (docs/ablate.md): a unit direction and its strength. A cut write y (a BF16 conv output) becomes
-// y - fl32(alpha c) d in FP32, c = d . y summed in the pinned order (visit_math.h: one CTA a column), each element one
-// FMA and unrounded: the residual sum it joins keeps its one BF16 rounding. A column's bits depend only on that column.
+enum class CutMode : std::uint8_t {
+    TwoSided = 0, // y -= fl32(alpha * (d . y)) * d
+    Relu     = 1, // if (d . y > floor) y -= fl32(alpha * ((d . y) - floor)) * d
+};
+
+enum class CutSite : std::uint8_t {
+    LaneWrite = 0, // post-conv attn/mlp write before residual add
+    PostLayer = 1, // post-layer residual h = bf16(cand + m) in visit_entry / final_mix
+};
+
+// --ablate (docs/ablate.md): unit direction(s) and strengths.
+// - TwoSided (default): y -= fl32(alpha * (d . y)) * d.
+// - Relu: only removes positive projection above `floor`: if (d . y > floor) y -= fl32(alpha * ((d . y) - floor)) * d.
+// - LaneWrite (default): acts on the post-conv lane output before adding to the residual (one BF16 rounding at the add).
+// - PostLayer: acts on the post-layer BF16 residual h = bf16(cand + m) and rounds back to BF16 (leaves h bit-exact when
+//   unclamped).
 //
-// --dynamic-ablation on: `lane_on` (null: every column is cut) is one byte a lane ([max lanes], device memory), read
-// after the kernel's dependency wait; a column whose lane's byte is 0 skips the cut entirely (no dot, no FMA), so its
-// bits are the plain instance's. The byte changes only between calls (on the call's stream), so captured graphs read
-// the current lanes' choice.
+// Per-column/per-lane gating:
+// - If `col_mode` is non-null ([T] device bytes, read after the dependency wait): 0 = stock (skip cut), 1 = answer/default
+//   (`direction`, `alpha`, `floor`), 2 = thinking (`thinking_direction`, `thinking_alpha`, `thinking_floor`; when
+//   `thinking_both` is true, applies `direction` and then `thinking_direction` sequentially as two independent clamps).
+// - Otherwise `lane_on` ([max lanes] device bytes, null: every column cut) selects answer/default on active lanes.
 struct ResidualCut {
-    const float* direction      = nullptr; // FP32 [H], unit length, 16-byte aligned
-    float alpha                 = 0.0F;    // in (0, 4]
-    const std::uint8_t* lane_on = nullptr;
-    [[nodiscard]] bool active() const noexcept { return direction != nullptr && alpha != 0.0F; }
+    const float* direction          = nullptr; // FP32 [H], unit length, 16-byte aligned (may be null if only thinking active)
+    float alpha                     = 0.0F;    // in [0, 4]
+    const std::uint8_t* lane_on     = nullptr;
+    const std::uint8_t* col_mode    = nullptr; // optional per-column mode [T]: 0=off, 1=answer, 2=thinking
+    const float* thinking_direction = nullptr; // optional FP32 [H] for col_mode == 2 (u_cot)
+    float thinking_alpha            = 0.0F;    // in [0, 4]
+    float floor                     = 0.0F;    // ReLU floor for answer/default
+    float thinking_floor            = 0.0F;    // ReLU floor for thinking
+    CutMode mode                    = CutMode::TwoSided;
+    CutSite site                    = CutSite::LaneWrite;
+    bool thinking_both              = false;   // col_mode == 2: apply u_ans and u_cot independently instead of replacing
+    [[nodiscard]] bool active() const noexcept {
+        return (direction != nullptr && alpha != 0.0F) ||
+               (thinking_direction != nullptr && thinking_alpha != 0.0F);
+    }
 };
 
 // visit_entry with the tail's post-MLP conv output cut before the residual add (the tail's layer's mlp lane). The

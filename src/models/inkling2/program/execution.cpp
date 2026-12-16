@@ -173,7 +173,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
     // The probes decide before the heads: a Cut lane's prompt is not complete (it prefills again with the cut).
     if (!probed.empty()) { (void)decide_gates(probed); }
     const auto restarting = [&](const Unit& u) {
-        return std::find(probed.begin(), probed.end(), u.index) != probed.end() &&
+        return !decode_only_ && std::find(probed.begin(), probed.end(), u.index) != probed.end() &&
                lanes_[u.index].gate == Lane::Gate::Cut;
     };
     PrefillGroupProgress out;
@@ -321,7 +321,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     lane.timed                  = std::max(lane.timed, lane.processed);
     // The probe decides before anything is sampled: a Cut request prefills its prompt again with the cut (its
     // stock pass's blocks and snapshots are the cache's), and the Engine sees a prompt not yet complete.
-    if (gate_column && decide_gates({&index, 1}) != 0) {
+    if (gate_column && decide_gates({&index, 1}) != 0 && !decode_only_) {
         out.rewound_prompt_tokens = restart_cut(index);
         out.capacity_released = true;
         out.timing            = timing_since(start);
@@ -641,9 +641,9 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
 }
 
 void ProgramImpl::run_forward(std::int32_t head_first, std::int32_t head_columns, const std::function<void()>& after_embed) {
-    if (gate_ != nullptr) {
-        // --dynamic-ablation: the cut instances when a lane of the call is cut or a graph captures it (any lanes
-        // replay it; each column reads its lane's byte), else the plain ones: a stock call costs nothing.
+    if (gate_ != nullptr || use_col_mode_) {
+        // --dynamic-ablation / per-column cut_mode: run the cut instances when any column is cut or a graph captures it
+        // (every lane's / column's mode byte governs each column), else the plain instances: a stock call costs nothing.
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(device_.stream, &capture));
         forward_.set_cut_call(call_cut_ || capture != cudaStreamCaptureStatusNone);

@@ -148,6 +148,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         sequence.mtp_draft_count = 0;
         request.lifecycle        = request.resume_lifecycle;
         request.replay.reset();
+        if (request.lifecycle == Lifecycle::Active) { sync_ablation_lane_decode(sequence, request); }
     };
 
     try {

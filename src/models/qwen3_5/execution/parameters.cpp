@@ -510,9 +510,9 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
             for (const LoopVisit& visit : config.loop->visits) {
                 visits.push_back({.layer = visit.layer, .pass = visit.pass});
             }
-            ablate = models::prepare_ablate(binding, config.loop->stored_layers, config.hidden_size, visits);
+            ablate = models::prepare_ablate(binding, config.loop->stored_layers, config.hidden_size, visits, true, false);
         } else if (model.weights_resident()) {
-            ablate = models::prepare_ablate(binding, config.num_hidden_layers, config.hidden_size);
+            ablate = models::prepare_ablate(binding, config.num_hidden_layers, config.hidden_size, {}, true, false);
         } else {
             planned_ablate_bytes = binding->device_bytes();
         }

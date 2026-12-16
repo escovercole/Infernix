@@ -1254,7 +1254,10 @@ Forward::CutCall Forward::cut_call_for(const ForwardBatch& batch, bool eager) co
     if (lane_cut_device_ == nullptr || !parameters_.ablate) { return CutCall::Always; }
     if (!eager || batch.host_slots.empty()) { return CutCall::Switched; }
     std::size_t cut = 0;
-    for (const std::int32_t slot : batch.host_slots) { cut += lane_cut_host_[slot] != 0 ? 1U : 0U; }
+    for (const std::int32_t slot : batch.host_slots) {
+        if (lane_cut_host_[slot] == 2U) { return CutCall::Switched; }
+        cut += lane_cut_host_[slot] != 0 ? 1U : 0U;
+    }
     return cut == 0 ? CutCall::None : cut == batch.host_slots.size() ? CutCall::All : CutCall::Switched;
 }
 

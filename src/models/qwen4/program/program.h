@@ -447,7 +447,9 @@ struct ProgramOptions {
     // <|im_end|>; a message holding gate_tool_token <tool_response> is a tool result, models/ablate/turns.h) reaches its
     // form's threshold. Null: --ablate cuts every request (or none without a sidecar).
     const artifact::AblateSidecar::Gate* ablation_gate = nullptr;
+    bool ablation_thinking                             = false;
     TokenId gate_open_token = -1, gate_user_token = -1, gate_end_token = -1, gate_tool_token = -1;
+    TokenId think_open_token = -1, think_close_token = -1;
     // EngineOptions::expert_tail_skip (approximate, 0: off): execution::ForwardExperts::tail_skip_rank.
     std::uint32_t expert_tail_skip = 0;
     bool expert_cache = true;

@@ -6,10 +6,30 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <limits>
 
 namespace infernix::models::ablate {
 
-double gate_score(const Gate& gate, const std::uint16_t* rows, std::uint32_t hidden) noexcept {
+double gate_score(const Gate& gate, const std::uint16_t* rows, std::uint32_t hidden, bool thinking) noexcept {
+    if (gate.rule == artifact::AblateSidecar::GateRule::Conjunction) {
+        const auto& thresholds = gate.layer_thresholds(thinking);
+        double min_margin      = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < gate.layers.size(); ++i) {
+            const float* d         = gate.direction.data() + i * hidden;
+            const std::uint16_t* x = rows + i * hidden;
+            double dot             = 0.0;
+            for (std::uint32_t h = 0; h < hidden; ++h) {
+                const std::uint32_t bits = std::uint32_t{x[h]} << 16U;
+                float v                  = 0.0F;
+                std::memcpy(&v, &bits, sizeof(v));
+                dot += static_cast<double>(d[h]) * static_cast<double>(v);
+            }
+            if (!std::isfinite(dot)) { return std::numeric_limits<double>::quiet_NaN(); }
+            const double margin = dot - thresholds[i];
+            if (margin < min_margin) { min_margin = margin; }
+        }
+        return min_margin;
+    }
     double score = 0.0;
     for (std::size_t i = 0; i < gate.layers.size(); ++i) {
         const float* d         = gate.direction.data() + i * hidden;
@@ -70,6 +90,14 @@ std::uint64_t gate_digest(const Gate& gate) {
     append(gate.layers.data(), gate.layers.size() * sizeof(gate.layers[0]));
     append(gate.weights.data(), gate.weights.size() * sizeof(gate.weights[0]));
     append(gate.direction.data(), gate.direction.size() * sizeof(gate.direction[0]));
+    // Keep the exact digest of existing WeightedSum + UserTurns gates; mix rule/scope/layer_thresholds otherwise.
+    if (gate.rule != artifact::AblateSidecar::GateRule::WeightedSum ||
+        gate.scope != artifact::AblateSidecar::GateScope::UserTurns) {
+        const std::uint8_t meta[2] = {static_cast<std::uint8_t>(gate.rule), static_cast<std::uint8_t>(gate.scope)};
+        append(meta, sizeof(meta));
+        append(gate.layer_thresholds_off.data(), gate.layer_thresholds_off.size() * sizeof(double));
+        append(gate.layer_thresholds_on.data(), gate.layer_thresholds_on.size() * sizeof(double));
+    }
     return content_hash(bytes.data(), bytes.size());
 }
 

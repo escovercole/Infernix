@@ -426,6 +426,8 @@ public:
     // --dynamic-ablation's gate reads its user turns by and causal scoring finds the last user message's end by
     // (ScoreOptions::hidden_states_at_last_user_end). Set once, before the first request.
     void set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId tool);
+    // Optional thinking span markers (<think>, </think>) for two-phase thinking-channel ablation sidecars.
+    void set_thinking_tokens(TokenId open, TokenId close);
     // The Engine's observer for the Program's run-time warnings (--dynamic-ablation's); without one they go to stderr.
     void set_diagnostics(DiagnosticObserver observer);
     // Reservations stay owned by their lane through commit. Failure leaves prior permits intact.

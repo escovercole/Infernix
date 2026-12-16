@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -141,6 +142,7 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
         static_cast<std::size_t>(ik::kKvHeads) * ik::staging_ring_pages(capacity) * ik::kKeyUnit * kD;
     add(b.tokens, T * 4), add(b.lane, T * 4), add(b.position, T * 4), add(b.first, ik::kMaxAttentionLanes * 4);
     add(b.groups, 3 * static_cast<std::size_t>(max_groups(max_lanes, capacity)) * 4);
+    add(b.cut_mode, T);
     add(b.history, lanes * history_words * 2);
     add(b.staging_k, lanes * staging_words * 2), add(b.staging_v, lanes * staging_words * 2);
     if (window != ik::KvCodec::Bf16) {
@@ -384,9 +386,16 @@ void Forward::prepare(const CallPlan& call) {
     };
     copy(b_.tokens, call.tokens), copy(b_.lane, call.lane), copy(b_.position, call.position);
     copy(b_.first, call.first), copy(b_.groups, groups);
+    if (!call.cut_mode.empty()) {
+        if (call.cut_mode.size() != call.tokens.size()) {
+            throw std::invalid_argument("inkling2 forward: cut_mode must match the call's columns");
+        }
+        CUDA_CHECK(cudaMemcpy(b_.cut_mode, call.cut_mode.data(), call.cut_mode.size(), cudaMemcpyHostToDevice));
+    }
 }
 
-void Forward::upload(const CallPlan& call, std::int32_t* staging, cudaStream_t stream) {
+void Forward::upload(const CallPlan& call, std::int32_t* staging, cudaStream_t stream,
+                     std::span<const std::uint8_t> cut_mode) {
     const std::vector<std::int32_t> groups = layout_call(call);
     std::int32_t* at = staging;
     const auto copy = [&](void* dst, const std::vector<std::int32_t>& src) {
@@ -396,6 +405,14 @@ void Forward::upload(const CallPlan& call, std::int32_t* staging, cudaStream_t s
     };
     copy(b_.tokens, call.tokens), copy(b_.lane, call.lane), copy(b_.position, call.position);
     copy(b_.first, call.first), copy(b_.groups, groups);
+    const std::span<const std::uint8_t> modes = !cut_mode.empty() ? cut_mode : std::span<const std::uint8_t>(call.cut_mode);
+    if (!modes.empty()) {
+        if (modes.size() != call.tokens.size()) {
+            throw std::invalid_argument("inkling2 forward: cut_mode must match the call's columns");
+        }
+        std::memcpy(at, modes.data(), modes.size());
+        CUDA_CHECK(cudaMemcpyAsync(b_.cut_mode, at, modes.size(), cudaMemcpyHostToDevice, stream));
+    }
 }
 
 ik::ColumnMap Forward::column_map() const { return {b_.lane, b_.position, b_.first, columns_}; }
@@ -543,6 +560,12 @@ void Forward::capture_hidden(std::uint32_t visit, const std::uint16_t* rows, cud
 
 ik::ResidualCut Forward::ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept {
     ik::ResidualCut cut = p_.ablate_cut(visit, lane);
+    if (!cut.active()) { return {}; }
+    if (use_col_mode_) {
+        if (!cut_call_) { return {}; }
+        cut.col_mode = b_.cut_mode;
+        return cut;
+    }
     if (gate_mask_ != nullptr) {
         if (!cut_call_) { return {}; }
         cut.lane_on = gate_mask_;

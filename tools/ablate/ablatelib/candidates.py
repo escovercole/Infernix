@@ -247,12 +247,29 @@ def export_path(out: Path, name: str) -> Path:
 
 
 def same_cut(a: Path, b: Path) -> bool:
-    """Whether two sidecars cut the same: the same alpha tables and the same direction rows (their provenance text
-    and gate may differ)."""
+    """Whether two sidecars cut the same: the same alpha tables, cut modes/options, and direction rows (their
+    provenance text and gate may differ)."""
     sa, sb = SC.load(a), SC.load(b)
-    if any(sa.config.get(k) != sb.config.get(k) for k in SC.TABLES):
+    if any(sa.config.get(k) != sb.config.get(k) for k in (*SC.TABLES, "alpha_thinking_per_layer")):
         return False
-    return sa.direction.shape == sb.direction.shape and sa.direction.tobytes() == sb.direction.tobytes()
+    defaults = (
+        ("clamp", "two_sided"),
+        ("floor", 0.0),
+        ("thinking_floor", 0.0),
+        ("thinking_mode", "replace"),
+        ("decode_only", False),
+    )
+    if any(sa.config.get(k, d) != sb.config.get(k, d) for k, d in defaults):
+        return False
+    if sa.direction.shape != sb.direction.shape or sa.direction.tobytes() != sb.direction.tobytes():
+        return False
+    if (sa.direction_thinking is None) != (sb.direction_thinking is None):
+        return False
+    if sa.direction_thinking is not None and sb.direction_thinking is not None:
+        if (sa.direction_thinking.shape != sb.direction_thinking.shape or
+                sa.direction_thinking.tobytes() != sb.direction_thinking.tobytes()):
+            return False
+    return True
 
 
 def tool_version() -> str:

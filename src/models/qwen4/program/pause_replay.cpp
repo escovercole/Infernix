@@ -216,6 +216,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     // The cached state may reach the paused frontier itself: then nothing replays.
     lane.replay = lane.state_tokens < r.target;
     lane.phase  = lane.replay ? Phase::Prefill : Phase::Decode;
+    if (!lane.replay) { sync_lane_ablation_decode(lane, index); }
     // A replay's first prefill call waits per layer for the restore (prefix_waits); a lane that decodes at once
     // has no such call, and its rounds (decode, verification, drafting) are graphs that wait for nothing: the
     // compute stream waits here for the whole restore, which the lane's first round reads.

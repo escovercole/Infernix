@@ -704,6 +704,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         }
         program_options.ablation_gate = &*ablate->sidecar.gate;
     }
+    if (const models::AblateSidecarBinding* ablate = plan.ablate(); ablate != nullptr) {
+        program_options.ablation_thinking = ablate->sidecar.has_thinking || ablate->sidecar.decode_only;
+    }
     if (resident_experts) {
         // The resident expert mode: the experts are read in place, so no offload service runs.
         program_options.resident_experts  = true;
@@ -1344,6 +1347,18 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             const std::vector<TokenId> tool = instance->frontend.tokenize_text("<tool_response>");
             program_options.gate_tool_token = tool.size() == 1 ? tool.front() : TokenId{-1};
         }
+        const auto opt_one = [&](std::string_view text) {
+            const std::vector<TokenId> ids = instance->frontend.tokenize_text(text);
+            return ids.size() == 1 ? ids.front() : TokenId{-1};
+        };
+        program_options.think_open_token  = opt_one("<think>");
+        program_options.think_close_token = opt_one("</think>");
+    }
+    if (const auto* ablate = instance->model->ablate(); ablate != nullptr && ablate->sidecar.has_thinking) {
+        if (program_options.think_open_token < 0 || program_options.think_close_token < 0) {
+            throw std::invalid_argument("--ablate: thinking-channel sidecar requires <think> and </think> tokens");
+        }
+        program_options.ablation_thinking = true;
     }
     // --dynamic-ablation: the Model's gate.
     if (program_options.ablation_gate != nullptr) {

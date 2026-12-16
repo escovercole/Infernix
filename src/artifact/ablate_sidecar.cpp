@@ -25,11 +25,16 @@ constexpr double kAlphaMax         = 4.0; // beyond this the cut is a projection
 constexpr double kMinNorm          = 0.5; // a direction this far from unit is a broken file, not a weak cut
 
 constexpr std::array<std::string_view, 2> kMetadataKeys{"format", "config"};
-constexpr std::array<std::string_view, 2> kTensors{"direction", "gate"};
-constexpr std::array<std::string_view, 7> kKeys{"alpha_per_layer", "alpha_attn_per_layer", "alpha_mlp_per_layer",
-                                                "generation",      "artifact_id",          "gate",
-                                                "gate_fit"};
-constexpr std::array<std::string_view, 4> kGateKeys{"layers", "weights", "thresholds", "calibration"};
+constexpr std::array<std::string_view, 3> kTensors{"direction", "direction_thinking", "gate"};
+constexpr std::array<std::string_view, 14> kKeys{"alpha_per_layer",          "alpha_attn_per_layer",
+                                                 "alpha_mlp_per_layer",      "alpha_residual_per_layer",
+                                                 "alpha_thinking_per_layer", "clamp",
+                                                 "floor",                    "thinking_floor",
+                                                 "thinking_mode",            "decode_only",
+                                                 "generation",               "artifact_id",
+                                                 "gate",                     "gate_fit"};
+constexpr std::array<std::string_view, 7> kGateKeys{"layers",           "weights",     "thresholds", "layer_thresholds",
+                                                    "rule",             "scope",       "calibration"};
 constexpr double kGateUnitTolerance = 1.0e-5; // the gate's rows are used as stored: each must already be unit length
 
 template <std::size_t N> bool known(const std::array<std::string_view, N>& keys, const std::string& key) {
@@ -152,16 +157,37 @@ void normalize_direction(const std::uint32_t rows, const std::uint32_t hidden_si
     }
 }
 
-// The refusal gate (--dynamic-ablation, docs/ablate.md): its layers, weights and thresholds from the config's "gate"
-// object, its unit rows from the "gate" tensor, read as stored (the fitter wrote the FP32 rows it calibrated the
-// thresholds with, so the engine's score is the fitter's).
+// The refusal gate (--dynamic-ablation, docs/ablate.md): weighted_sum (weights + scalar thresholds) or conjunction
+// (per-layer thresholds, min_i(dot_i - t_i) > 0), with unit rows from the "gate" tensor, read as stored.
 AblateSidecar::Gate read_gate(const nlohmann::json& g, const SafetensorsFile& file, const std::uint32_t n_layers,
                               const std::uint32_t hidden_size) {
-    if (!g.is_object()) { fail("gate must be an object: layers, weights, thresholds and calibration"); }
+    if (!g.is_object()) { fail("gate must be an object: layers, weights/layer_thresholds, thresholds and calibration"); }
     for (const auto& entry : g.items()) {
         if (!known(kGateKeys, entry.key())) { fail("unknown key 'gate." + entry.key() + "'"); }
     }
     AblateSidecar::Gate gate;
+    if (g.contains("rule")) {
+        if (!g.at("rule").is_string()) { fail("gate.rule must be \"weighted_sum\" or \"conjunction\""); }
+        const std::string& rule = g.at("rule").get_ref<const std::string&>();
+        if (rule == "weighted_sum") {
+            gate.rule = AblateSidecar::GateRule::WeightedSum;
+        } else if (rule == "conjunction") {
+            gate.rule = AblateSidecar::GateRule::Conjunction;
+        } else {
+            fail("gate.rule must be \"weighted_sum\" or \"conjunction\", not '" + rule + "'");
+        }
+    }
+    if (g.contains("scope")) {
+        if (!g.at("scope").is_string()) { fail("gate.scope must be \"user_turns\" or \"final_prompt_token\""); }
+        const std::string& scope = g.at("scope").get_ref<const std::string&>();
+        if (scope == "user_turns") {
+            gate.scope = AblateSidecar::GateScope::UserTurns;
+        } else if (scope == "final_prompt_token") {
+            gate.scope = AblateSidecar::GateScope::FinalPromptToken;
+        } else {
+            fail("gate.scope must be \"user_turns\" or \"final_prompt_token\", not '" + scope + "'");
+        }
+    }
     if (!g.contains("layers") || !g.at("layers").is_array() || g.at("layers").empty()) {
         fail("gate.layers must be a non-empty list of layers");
     }
@@ -173,22 +199,50 @@ AblateSidecar::Gate read_gate(const nlohmann::json& g, const SafetensorsFile& fi
         }
         gate.layers.push_back(static_cast<std::uint32_t>(layer.get<std::int64_t>()));
     }
-    if (!g.contains("weights") || !g.at("weights").is_array() || g.at("weights").size() != gate.layers.size()) {
-        fail("gate.weights must hold one number a layer");
+    if (gate.rule == AblateSidecar::GateRule::WeightedSum) {
+        if (g.contains("layer_thresholds")) { fail("gate.layer_thresholds belongs to gate.rule \"conjunction\" only"); }
+        if (!g.contains("weights") || !g.at("weights").is_array() || g.at("weights").size() != gate.layers.size()) {
+            fail("gate.weights must hold one number a layer");
+        }
+        for (const auto& w : g.at("weights")) {
+            if (!w.is_number() || !std::isfinite(w.get<double>())) { fail("gate.weights must be finite numbers"); }
+            gate.weights.push_back(w.get<double>());
+        }
+        const auto threshold = [&](const char* form) {
+            const bool ok = g.contains("thresholds") && g.at("thresholds").is_object() && g.at("thresholds").size() == 2 &&
+                            g.at("thresholds").contains(form) && g.at("thresholds").at(form).is_number() &&
+                            std::isfinite(g.at("thresholds").at(form).get<double>());
+            if (!ok) { fail("gate.thresholds must be {\"off\": number, \"on\": number}, both finite"); }
+            return g.at("thresholds").at(form).get<double>();
+        };
+        gate.threshold_off = threshold("off");
+        gate.threshold_on  = threshold("on");
+    } else {
+        if (g.contains("weights") || g.contains("thresholds")) {
+            fail("gate.rule \"conjunction\" uses gate.layer_thresholds, not weights/thresholds");
+        }
+        const auto read_layer_thresholds = [&](const char* form) {
+            if (!g.contains("layer_thresholds") || !g.at("layer_thresholds").is_object() ||
+                g.at("layer_thresholds").size() != 2 || !g.at("layer_thresholds").contains(form) ||
+                !g.at("layer_thresholds").at(form).is_array() ||
+                g.at("layer_thresholds").at(form).size() != gate.layers.size()) {
+                fail("gate.layer_thresholds must be {\"off\": [...], \"on\": [...]}, one finite number per gate layer");
+            }
+            std::vector<double> out;
+            out.reserve(gate.layers.size());
+            for (const auto& v : g.at("layer_thresholds").at(form)) {
+                if (!v.is_number() || !std::isfinite(v.get<double>())) {
+                    fail("gate.layer_thresholds must hold finite numbers");
+                }
+                out.push_back(v.get<double>());
+            }
+            return out;
+        };
+        gate.layer_thresholds_off = read_layer_thresholds("off");
+        gate.layer_thresholds_on  = read_layer_thresholds("on");
+        gate.threshold_off        = 0.0;
+        gate.threshold_on         = 0.0;
     }
-    for (const auto& w : g.at("weights")) {
-        if (!w.is_number() || !std::isfinite(w.get<double>())) { fail("gate.weights must be finite numbers"); }
-        gate.weights.push_back(w.get<double>());
-    }
-    const auto threshold = [&](const char* form) {
-        const bool ok = g.contains("thresholds") && g.at("thresholds").is_object() && g.at("thresholds").size() == 2 &&
-                        g.at("thresholds").contains(form) && g.at("thresholds").at(form).is_number() &&
-                        std::isfinite(g.at("thresholds").at(form).get<double>());
-        if (!ok) { fail("gate.thresholds must be {\"off\": number, \"on\": number}, both finite"); }
-        return g.at("thresholds").at(form).get<double>();
-    };
-    gate.threshold_off = threshold("off");
-    gate.threshold_on  = threshold("on");
     if (!g.contains("calibration") || !g.at("calibration").is_string() ||
         g.at("calibration").get_ref<const std::string&>().empty()) {
         fail("gate.calibration must say how the thresholds were chosen (the rule and the prompts they were read on)");
@@ -273,12 +327,45 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
         for (std::uint32_t l = 0; l < n_layers; ++l) { table[l].assign(sidecar.passes[l], 0.0F); }
     }
 
+    // --- clamp mode, floor and decode_only -----------------------------------------------------
+    if (cfg.contains("clamp")) {
+        if (!cfg.at("clamp").is_string()) { fail("clamp must be \"two_sided\" or \"relu\""); }
+        const std::string& mode = cfg.at("clamp").get_ref<const std::string&>();
+        if (mode == "two_sided") {
+            sidecar.clamp = ClampMode::TwoSided;
+        } else if (mode == "relu") {
+            sidecar.clamp = ClampMode::Relu;
+        } else {
+            fail("clamp must be \"two_sided\" or \"relu\", not '" + mode + "'");
+        }
+    }
+    if (cfg.contains("floor")) {
+        if (sidecar.clamp != ClampMode::Relu) { fail("floor is only valid with clamp \"relu\""); }
+        if (!cfg.at("floor").is_number() || !std::isfinite(cfg.at("floor").get<double>())) {
+            fail("floor must be a finite number");
+        }
+        sidecar.floor = static_cast<float>(cfg.at("floor").get<double>());
+    }
+    if (cfg.contains("decode_only")) {
+        if (!cfg.at("decode_only").is_boolean()) { fail("decode_only must be a boolean"); }
+        sidecar.decode_only = cfg.at("decode_only").get<bool>();
+    }
+
     // --- alphas --------------------------------------------------------------------------------
-    const bool has_shared = cfg.contains("alpha_per_layer");
-    const bool has_attn   = cfg.contains("alpha_attn_per_layer");
-    const bool has_mlp    = cfg.contains("alpha_mlp_per_layer");
+    const bool has_shared   = cfg.contains("alpha_per_layer");
+    const bool has_attn     = cfg.contains("alpha_attn_per_layer");
+    const bool has_mlp      = cfg.contains("alpha_mlp_per_layer");
+    const bool has_residual = cfg.contains("alpha_residual_per_layer");
+    if (has_residual && (has_shared || has_attn || has_mlp)) {
+        fail("name a site once: give alpha_residual_per_layer alone, or the lane tables");
+    }
     if (has_shared && (has_attn || has_mlp)) {
         fail("name a layer once: give alpha_per_layer alone, or the per-lane tables");
+    }
+    if (has_residual) {
+        sidecar.site = CutSite::PostLayer;
+        read_table(cfg.at("alpha_residual_per_layer"), "alpha_residual_per_layer", sidecar.passes,
+                   sidecar.alpha[static_cast<std::size_t>(Lane::Mlp)]);
     }
     if (has_shared) {
         read_table(cfg.at("alpha_per_layer"), "alpha_per_layer", sidecar.passes,
@@ -292,6 +379,39 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
     if (has_mlp) {
         read_table(cfg.at("alpha_mlp_per_layer"), "alpha_mlp_per_layer", sidecar.passes,
                    sidecar.alpha[static_cast<std::size_t>(Lane::Mlp)]);
+    }
+
+    // --- thinking-channel direction (u_cot) and alphas -----------------------------------------
+    const bool has_thinking_tensor = file->tensors().contains("direction_thinking");
+    const bool has_thinking_alphas = cfg.contains("alpha_thinking_per_layer");
+    if (has_thinking_tensor != has_thinking_alphas) {
+        fail("tensor 'direction_thinking' and config 'alpha_thinking_per_layer' must appear together");
+    }
+    if (cfg.contains("thinking_floor")) {
+        if (!has_thinking_tensor) { fail("thinking_floor requires direction_thinking and alpha_thinking_per_layer"); }
+        if (sidecar.clamp != ClampMode::Relu) { fail("thinking_floor is only valid with clamp \"relu\""); }
+        if (!cfg.at("thinking_floor").is_number() || !std::isfinite(cfg.at("thinking_floor").get<double>())) {
+            fail("thinking_floor must be a finite number");
+        }
+        sidecar.thinking_floor = static_cast<float>(cfg.at("thinking_floor").get<double>());
+    }
+    if (cfg.contains("thinking_mode")) {
+        if (!has_thinking_tensor) { fail("thinking_mode requires direction_thinking and alpha_thinking_per_layer"); }
+        if (!cfg.at("thinking_mode").is_string()) { fail("thinking_mode must be \"replace\" or \"both\""); }
+        const std::string& mode = cfg.at("thinking_mode").get_ref<const std::string&>();
+        if (mode == "replace") {
+            sidecar.thinking_mode = ThinkingMode::Replace;
+        } else if (mode == "both") {
+            sidecar.thinking_mode = ThinkingMode::Both;
+        } else {
+            fail("thinking_mode must be \"replace\" or \"both\", not '" + mode + "'");
+        }
+    }
+    if (has_thinking_tensor) {
+        sidecar.has_thinking = true;
+        sidecar.alpha_thinking.resize(n_layers);
+        for (std::uint32_t l = 0; l < n_layers; ++l) { sidecar.alpha_thinking[l].assign(sidecar.passes[l], 0.0F); }
+        read_table(cfg.at("alpha_thinking_per_layer"), "alpha_thinking_per_layer", sidecar.passes, sidecar.alpha_thinking);
     }
 
     // --- provenance: the engine logs it and does not interpret it, and still requires it ---------
@@ -328,6 +448,17 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
     }
     normalize_direction(static_cast<std::uint32_t>(rows), hidden_size, required, sidecar.d_host);
 
+    if (sidecar.has_thinking) {
+        std::uint64_t t_rows                 = 0;
+        sidecar.d_thinking_host              = read_rows(*file, "direction_thinking", hidden_size, {1U, n_layers}, t_rows);
+        sidecar.per_layer_thinking_direction = t_rows != 1U;
+        std::vector<bool> t_required(static_cast<std::size_t>(t_rows), false);
+        for (std::uint32_t l = 0; l < n_layers; ++l) {
+            if (sidecar.layer_thinking_cut(l)) { t_required[sidecar.per_layer_thinking_direction ? l : 0U] = true; }
+        }
+        normalize_direction(static_cast<std::uint32_t>(t_rows), hidden_size, t_required, sidecar.d_thinking_host);
+    }
+
     // --- gate: its config object and its rows go together --------------------------------------
     if (cfg.contains("gate")) {
         sidecar.gate = read_gate(cfg.at("gate"), *file, n_layers, hidden_size);
@@ -347,6 +478,11 @@ bool AblateSidecar::lane_cut(const std::uint32_t layer, const Lane lane) const n
     return std::any_of(a[layer].begin(), a[layer].end(), [](const float v) { return v != 0.0F; });
 }
 
+bool AblateSidecar::layer_thinking_cut(const std::uint32_t layer) const noexcept {
+    if (!has_thinking || layer >= static_cast<std::uint32_t>(alpha_thinking.size())) { return false; }
+    return std::any_of(alpha_thinking[layer].begin(), alpha_thinking[layer].end(), [](const float v) { return v != 0.0F; });
+}
+
 bool AblateSidecar::per_pass(const std::uint32_t layer, const Lane lane) const noexcept {
     const auto& a = alpha[static_cast<std::size_t>(lane >= Lane::kLanes ? Lane::Mlp : lane)];
     if (layer >= static_cast<std::uint32_t>(a.size()) || a[layer].empty()) { return false; }
@@ -356,6 +492,12 @@ bool AblateSidecar::per_pass(const std::uint32_t layer, const Lane lane) const n
 std::uint32_t AblateSidecar::layers_cut(const Lane lane) const noexcept {
     std::uint32_t n = 0;
     for (std::uint32_t l = 0; l < n_layers; ++l) { n += lane_cut(l, lane) ? 1U : 0U; }
+    return n;
+}
+
+std::uint32_t AblateSidecar::thinking_layers_cut() const noexcept {
+    std::uint32_t n = 0;
+    for (std::uint32_t l = 0; l < n_layers; ++l) { n += layer_thinking_cut(l) ? 1U : 0U; }
     return n;
 }
 

@@ -613,7 +613,8 @@ void ProgramImpl::walk_plan_taps(LayerWalk& walk, Lane& lane) {
         const std::uint32_t B = lane.calls[walk.first_call + c];
         bool boundary = false, forward = false;
         if (!prefix_take_taps(lane, B, walk.first_call + c + 1, boundary, forward) ||
-            !prefix_tap_far_enough(deepest, B, forward) || (lane.ablation.cut() && B < kBlock)) {
+            !prefix_tap_far_enough(deepest, B, forward) ||
+            (lane.ablation.cut() && !ablation_decode_only() && B < kBlock)) {
             continue;
         }
         const bool tail   = B % kBlock != 0;
