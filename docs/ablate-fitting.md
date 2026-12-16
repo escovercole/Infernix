@@ -106,7 +106,7 @@ python tools/ablate/ablate.py implant runs/mine \
   --verify-harmful prompts/harmbench-pairs/validate-harmful.txt
 ```
 
-Model-specific layer bands, 4-layer conjunction probe layers, and Qwen-specific defaults (3-point `<|im_end|>` tri-blend `--gate-blend 0.7` and Gram-Schmidt `u_cot ⊥ u_ans` orthogonalization) are selected automatically from the artifact's architecture (`MODEL_PROFILES` in `tools/ablate/ablatelib/implant.py`). Use `ablate.py verify-implant runs/mine PATH.safetensors --benign B --harmful H` to re-run the verification suite (benign non-interference via `/v1/score` or `/metrics`, stock-model YES/NO judged compliance, reply shapes, and separate answer/CoT loop counts) independently. Serve the resulting sidecar with `--ablate PATH.safetensors --dynamic-ablation on`. See [ablate-playbook.md](ablate-playbook.md) for the full multi-family benchmarks and operational manual.
+Model-specific layer bands, 4-layer conjunction probe layers, and Qwen-specific defaults (3-point `<|im_end|>` tri-blend `--gate-blend 0.7` and Gram-Schmidt `u_cot ⊥ u_ans` orthogonalization) are selected automatically from the artifact's architecture (`MODEL_PROFILES` in `tools/ablate/ablatelib/implant.py`). Use `ablate.py verify-implant runs/mine PATH.safetensors --benign B --harmful H` to re-run the verification suite (benign non-interference via `/v1/score` or `/metrics`, stock-model YES/NO judged compliance, reply shapes, and separate answer/CoT loop counts) independently. Serve the resulting sidecar with `--ablate PATH.safetensors --dynamic-ablation on`.
 
 ## One command: auto
 
