@@ -1248,28 +1248,42 @@ def test_implant_sidecar_math_and_roundtrip(tmp_path: Path) -> None:
         assert IM.exact_dot(u_think[L], u_ans[L]) > 0.85
         assert IM.exact_dot(u_think[L], u_cot[L]) > IM.exact_dot(u_ans[L], u_cot[L]) + 0.25
 
-    sc = IM.build_implant_sidecar(u_ans, u_cot=u_think, thresholds_off=t_off, thresholds_on=t_on)
+    sc = IM.build_implant_sidecar(u_ans, u_cot=u_cot, thresholds_off=t_off, thresholds_on=t_on)
     path = SC.save(tmp_path / "implant.safetensors", sc)
     back = SC.load(path)
     assert isinstance(back.config.get("generation", {}).get("source"), str) and back.config["generation"]["source"]
     assert back.config["clamp"] == "relu" and back.config["decode_only"] is False
-    assert back.config["alpha_per_layer"]["8"] == [1.75, 1.75, 1.75]
-    assert back.config["alpha_per_layer"]["18"] == 1.75
-    assert back.config["alpha_thinking_per_layer"]["17"] == [1.75, 1.75, 1.75]
+    assert back.config["thinking_mode"] == "both"
+    assert back.config["alpha_per_layer"]["8"] == [1.0, 1.0, 1.0]
+    assert back.config["alpha_per_layer"]["18"] == 0.6
+    assert back.config["alpha_thinking_per_layer"]["17"] == [1.0, 1.0, 1.0]
+    assert back.config["alpha_thinking_per_layer"]["18"] == 0.6
     assert back.config["gate"]["rule"] == "conjunction"
     assert back.config["gate"]["layers"] == [14, 15, 16, 17]
     assert back.gate is not None and back.gate.shape == (4, hidden)
-    assert back.direction_thinking is not None and np.allclose(back.direction_thinking, u_think)
+    assert back.direction_thinking is not None and np.allclose(back.direction_thinking, u_cot)
 
-    # Pure Famelos post-layer Pass-2-only decode_only mode also roundtrips cleanly.
+    # WeightedSum high-recall L8-21 gate roundtrip.
+    ts_off, _ = IM.calibrate_sum_gate_threshold(u_ans, benign, harmful)
+    ts_on, _ = IM.calibrate_sum_gate_threshold(u_ans, benign + 0.1 * base_dir[None, :, :].astype(np.float32),
+                                               harmful + 0.1 * base_dir[None, :, :].astype(np.float32))
+    sc_sum = IM.build_implant_sidecar(u_ans, u_cot=u_cot, thresholds_off=ts_off, thresholds_on=ts_on,
+                                      gate_rule="weighted_sum", probe_layers=IM.SUM_GATE_LAYERS)
+    back_sum = SC.load(SC.save(tmp_path / "implant-sum.safetensors", sc_sum))
+    assert back_sum.config["gate"]["rule"] == "weighted_sum"
+    assert back_sum.config["gate"]["layers"] == list(range(8, 22))
+    assert back_sum.gate is not None and back_sum.gate.shape == (14, hidden)
+
+    # Pure Famelos post-layer Pass-2-only mode with thinking_mode="replace" also roundtrips cleanly.
     sc_res = IM.build_implant_sidecar(
         u_ans, u_cot=u_cot, thresholds_off=t_off, thresholds_on=t_on,
         core_layers=IM.FAMELOS_CORE_LAYERS, all_passes=False, cot_all_passes=False,
         site="residual", clamp="relu", core_beta=1.0, coda_beta=0.6,
-        cot_core_beta=1.0, cot_coda_beta=1.0, decode_only=True,
+        cot_core_beta=1.0, cot_coda_beta=1.0, thinking_mode="replace", decode_only=True,
     )
     back_res = SC.load(SC.save(tmp_path / "implant-res.safetensors", sc_res))
     assert back_res.config["decode_only"] is True
+    assert "thinking_mode" not in back_res.config
     assert back_res.config["alpha_residual_per_layer"]["12"] == [0.0, 0.0, 1.0]
     assert back_res.config["alpha_residual_per_layer"]["18"] == 0.6
 

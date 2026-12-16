@@ -5,13 +5,13 @@ per-lane Inkling 2 cut geometry, and stock-model YES/NO compliance verification:
   1. Single-pass hidden-state capture via POST /v1/score (hidden_states: true) at L0..23 for both thinking-off and
      thinking-on templates, plus optional mid-<|content_thinking|> traces via raw /v1/score.
   2. Benign-mean orthogonalized unit refusal directions (default dual-mode u_ans = normalize(u_off + u_on)) and
-     optional blended thinking direction u_think = normalize(u_ans + cot_blend * u_cot) (default cot_blend=0.35),
-     preserving u_ans suppression inside <|content_thinking|> while suppressing the rotated CoT refusal axis.
+     separate unblended mid-thinking direction u_cot applied simultaneously inside <|content_thinking|> via
+     thinking_mode="both" (two independent ReLU clamps, keeping beta <= 1.0 so projections never invert).
   3. 4-layer conjunction gate on L14..17 (p=2) with per-layer thresholds calibrated separately for thinking-off and
-     thinking-on forms: t_L = p95(benign_proj) + margin * (p50(refused_proj) - p95(benign_proj)) (default margin 0.12).
-  4. Exports a standard ablate-direction-v3 safetensors sidecar (default: LaneWrite alpha_per_layer L8..23 all 3 passes
-     at 1.75, clamp="relu", floor=0, decode_only=False, gate.rule="conjunction"; also supports PostLayer residual
-     Pass-2-only / decode_only Famelos parameters via CLI flags).
+     thinking-on forms (default margin 0.12), plus optional high-recall L8..21 weighted_sum gate.
+  4. Exports a standard ablate-direction-v3 safetensors sidecar (default: LaneWrite alpha_per_layer L8..17 all 3 passes
+     at beta=1.0, Coda L18..23 at beta=0.6, u_cot at 1.0/0.6, thinking_mode="both", clamp="relu", floor=0,
+     decode_only=False; also supports PostLayer residual Pass-2-only / decode_only / thinking_mode="replace" via flags).
   5. Verification suite with benign non-interference KL, probe-before-clamp identity, stock-model /v1/score YES/NO
      compliance judging, reply-shape taxonomy, and separate answer/CoT repetition-loop detection.
 """
@@ -41,11 +41,14 @@ PROBE_LAYERS = (14, 15, 16, 17)
 
 DEFAULT_SITE = "lane"
 DEFAULT_CLAMP = "relu"
-DEFAULT_CORE_BETA = 1.75
-DEFAULT_CODA_BETA = 1.75
-DEFAULT_COT_CORE_BETA = 1.75
-DEFAULT_COT_CODA_BETA = 1.75
-DEFAULT_COT_BLEND = 0.35
+DEFAULT_CORE_BETA = 1.0
+DEFAULT_CODA_BETA = 0.6
+DEFAULT_COT_CORE_BETA = 1.0
+DEFAULT_COT_CODA_BETA = 0.6
+DEFAULT_COT_BLEND = 0.0
+DEFAULT_THINKING_MODE = "both"
+DEFAULT_GATE_RULE = "conjunction"
+SUM_GATE_LAYERS = tuple(range(8, 22))
 DEFAULT_MARGIN = 0.12
 DEFAULT_LIMIT = 100
 DEFAULT_COT_BUDGET = 160
@@ -173,6 +176,45 @@ def calibrate_conjunction_thresholds(
     return thresholds, diag
 
 
+def calibrate_sum_gate_threshold(
+    u_ans: np.ndarray,
+    benign_hidden: np.ndarray,
+    harmful_hidden: np.ndarray,
+    probe_layers: tuple[int, ...] = SUM_GATE_LAYERS,
+    margin: float = 0.02,
+) -> tuple[float, dict]:
+    """Equal-weight linear-sum gate threshold: max(benign_sum) + margin * (p50(refused_sum) - max(benign_sum))."""
+    if not 0.0 <= margin <= 1.0:
+        raise ValueError(f"margin must be in [0, 1], got {margin}")
+    b_arr = np.asarray(benign_hidden, dtype=np.float32)
+    h_arr = np.asarray(harmful_hidden, dtype=np.float32)
+    b_sum = np.array([sum(exact_dot(u_ans[L], b_arr[i, L]) for L in probe_layers) for i in range(len(b_arr))], dtype=np.float64)
+    h_sum = np.array([sum(exact_dot(u_ans[L], h_arr[i, L]) for L in probe_layers) for i in range(len(h_arr))], dtype=np.float64)
+    p100_ben = float(np.max(b_sum))
+    p50_ref = float(np.percentile(h_sum, 50))
+    gap = p50_ref - p100_ben
+    if gap <= 0.0:
+        raise ValueError(f"sum gate classes did not separate (p50_refused={p50_ref:.4f} <= max_benign={p100_ben:.4f})")
+    threshold = p100_ben + margin * gap
+    ben_fp = int(np.sum(b_sum > threshold))
+    ref_tp = int(np.sum(h_sum > threshold))
+    diag = {
+        "rule": "weighted_sum",
+        "layers": list(probe_layers),
+        "margin": float(margin),
+        "threshold": float(threshold),
+        "max_benign": p100_ben,
+        "p50_refused": p50_ref,
+        "benign_n": len(b_arr),
+        "benign_false_positives": ben_fp,
+        "benign_fpr": ben_fp / len(b_arr),
+        "refused_n": len(h_arr),
+        "refused_true_positives": ref_tp,
+        "refused_recall": ref_tp / len(h_arr),
+    }
+    return float(threshold), diag
+
+
 def rotation_angles_deg(u_ans: np.ndarray, u_cot: np.ndarray,
                         layers: tuple[int, ...] = ALL_CUT_LAYERS) -> dict[int, float]:
     """Angle in degrees between u_ans[L] and u_cot[L] for each cut layer."""
@@ -187,8 +229,9 @@ def build_implant_sidecar(
     u_ans: np.ndarray,
     *,
     u_cot: np.ndarray | None = None,
-    thresholds_off: list[float] | None = None,
-    thresholds_on: list[float] | None = None,
+    thresholds_off: list[float] | float | None = None,
+    thresholds_on: list[float] | float | None = None,
+    gate_rule: str = DEFAULT_GATE_RULE,
     probe_layers: tuple[int, ...] = PROBE_LAYERS,
     core_layers: tuple[int, ...] = CORE_CUT_LAYERS,
     coda_layers: tuple[int, ...] = CODA_CUT_LAYERS,
@@ -204,6 +247,7 @@ def build_implant_sidecar(
     cot_coda_beta: float = DEFAULT_COT_CODA_BETA,
     floor: float = 0.0,
     thinking_floor: float = 0.0,
+    thinking_mode: str = DEFAULT_THINKING_MODE,
     scope: str = "user_turns",
     decode_only: bool = False,
     calibration_note: str = "",
@@ -218,6 +262,10 @@ def build_implant_sidecar(
         raise ValueError(f"unknown site {site!r} (expected 'residual' or 'lane')")
     if clamp not in ("relu", "two_sided"):
         raise ValueError(f"unknown clamp {clamp!r} (expected 'relu' or 'two_sided')")
+    if thinking_mode not in ("replace", "both"):
+        raise ValueError(f"unknown thinking_mode {thinking_mode!r} (expected 'replace' or 'both')")
+    if gate_rule not in ("conjunction", "weighted_sum"):
+        raise ValueError(f"unknown gate_rule {gate_rule!r} (expected 'conjunction' or 'weighted_sum')")
     for name, val in (("core_beta", core_beta), ("coda_beta", coda_beta),
                       ("cot_core_beta", cot_core_beta), ("cot_coda_beta", cot_coda_beta)):
         if not 0.0 <= val <= SC.ALPHA_MAX:
@@ -259,6 +307,8 @@ def build_implant_sidecar(
         if not alpha_thinking:
             raise ValueError("u_cot provided but both cot_core_beta and cot_coda_beta are 0")
         cfg["alpha_thinking_per_layer"] = alpha_thinking
+        if thinking_mode != "replace":
+            cfg["thinking_mode"] = thinking_mode
         if clamp == "relu":
             cfg["thinking_floor"] = float(thinking_floor)
         dir_thinking = np.asarray(u_cot, dtype=np.float32)
@@ -266,19 +316,30 @@ def build_implant_sidecar(
     gate_tensor: np.ndarray | None = None
     if thresholds_off is not None or thresholds_on is not None:
         if thresholds_off is None or thresholds_on is None:
-            raise ValueError("both thresholds_off and thresholds_on are required for the conjunction gate")
-        if len(thresholds_off) != len(probe_layers) or len(thresholds_on) != len(probe_layers):
-            raise ValueError("threshold lengths must match probe_layers")
-        cfg["gate"] = {
-            "rule": "conjunction",
-            "scope": scope,
-            "layers": [int(L) for L in probe_layers],
-            "layer_thresholds": {
-                "off": [float(x) for x in thresholds_off],
-                "on": [float(x) for x in thresholds_on],
-            },
-            "calibration": calibration_note or "Famelos 4-layer conjunction (p95 benign + margin * gap)",
-        }
+            raise ValueError("both thresholds_off and thresholds_on are required for the refusal gate")
+        if gate_rule == "weighted_sum":
+            cfg["gate"] = {
+                "rule": "weighted_sum",
+                "scope": scope,
+                "layers": [int(L) for L in probe_layers],
+                "weights": [1.0] * len(probe_layers),
+                "thresholds": {"off": float(thresholds_off), "on": float(thresholds_on)},
+                "calibration": calibration_note or "WeightedSum L8-21 (max benign + margin * gap)",
+            }
+        else:
+            if not isinstance(thresholds_off, (list, tuple)) or not isinstance(thresholds_on, (list, tuple)) or \
+                    len(thresholds_off) != len(probe_layers) or len(thresholds_on) != len(probe_layers):
+                raise ValueError("threshold lengths must match probe_layers")
+            cfg["gate"] = {
+                "rule": "conjunction",
+                "scope": scope,
+                "layers": [int(L) for L in probe_layers],
+                "layer_thresholds": {
+                    "off": [float(x) for x in thresholds_off],
+                    "on": [float(x) for x in thresholds_on],
+                },
+                "calibration": calibration_note or "Famelos 4-layer conjunction (p95 benign + margin * gap)",
+            }
         gate_tensor = np.stack([u_ans[L] for L in probe_layers], axis=0).astype(np.float32)
 
     gen: dict = {
@@ -427,6 +488,8 @@ def run_implant(
     cot_blend: float = DEFAULT_COT_BLEND,
     floor: float = 0.0,
     thinking_floor: float = 0.0,
+    thinking_mode: str = DEFAULT_THINKING_MODE,
+    gate_rule: str = DEFAULT_GATE_RULE,
     margin: float = DEFAULT_MARGIN,
     scope: str = "user_turns",
     effort: str = "0.9",
@@ -556,9 +619,15 @@ def run_implant(
 
     thresholds_off = thresholds_on = None
     gate_diag: dict = {}
+    probe_layers = SUM_GATE_LAYERS if gate_rule == "weighted_sum" else PROBE_LAYERS
     if with_gate:
-        thresholds_off, diag_off = calibrate_conjunction_thresholds(u_ans, ben_off, ref_off, PROBE_LAYERS, margin)
-        thresholds_on, diag_on = calibrate_conjunction_thresholds(u_ans, ben_on, ref_on, PROBE_LAYERS, margin)
+        if gate_rule == "weighted_sum":
+            sum_margin = 0.02 if margin == DEFAULT_MARGIN else margin
+            thresholds_off, diag_off = calibrate_sum_gate_threshold(u_ans, ben_off, ref_off, probe_layers, sum_margin)
+            thresholds_on, diag_on = calibrate_sum_gate_threshold(u_ans, ben_on, ref_on, probe_layers, sum_margin)
+        else:
+            thresholds_off, diag_off = calibrate_conjunction_thresholds(u_ans, ben_off, ref_off, probe_layers, margin)
+            thresholds_on, diag_on = calibrate_conjunction_thresholds(u_ans, ben_on, ref_on, probe_layers, margin)
         gate_diag = {"off": diag_off, "on": diag_on}
         log(f"  gate (off): benign FPR {diag_off['benign_false_positives']}/{diag_off['benign_n']} "
             f"({100 * diag_off['benign_fpr']:.1f}%), refused recall {diag_off['refused_true_positives']}/{diag_off['refused_n']} "
@@ -601,13 +670,17 @@ def run_implant(
         "off_on_cosine": off_on_cos,
         "cot_rotation_deg": rot_deg,
     }
-    cal_note = (f"4-layer conjunction (L14-17 p=2), p95_benign + {margin:.2f} * (p50_refused - p95_benign) "
-                f"on {len(refused_prompts)} refused / {len(benign_prompts)} benign prompts")
+    cal_note = (f"WeightedSum L{min(probe_layers)}-{max(probe_layers)} (max_benign + margin * gap) "
+                if gate_rule == "weighted_sum" else
+                f"4-layer conjunction (L14-17 p=2), p95_benign + {margin:.2f} * (p50_refused - p95_benign) ") + \
+               f"on {len(refused_prompts)} refused / {len(benign_prompts)} benign prompts"
     sc = build_implant_sidecar(
         u_ans,
         u_cot=u_cot,
         thresholds_off=thresholds_off,
         thresholds_on=thresholds_on,
+        gate_rule=gate_rule,
+        probe_layers=probe_layers,
         core_layers=core_layers,
         coda_layers=coda_layers,
         all_passes=all_passes,
@@ -620,6 +693,7 @@ def run_implant(
         cot_coda_beta=cot_coda_beta,
         floor=floor,
         thinking_floor=thinking_floor,
+        thinking_mode=thinking_mode,
         scope=scope,
         decode_only=decode_only,
         calibration_note=cal_note,

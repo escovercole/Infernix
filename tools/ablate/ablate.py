@@ -326,6 +326,8 @@ def cmd_implant(a) -> int:
         cot_blend=a.cot_blend,
         floor=a.floor,
         thinking_floor=a.thinking_floor,
+        thinking_mode=a.thinking_mode,
+        gate_rule=a.gate_rule,
         margin=a.margin,
         scope=a.scope,
         effort=a.effort,
@@ -572,14 +574,18 @@ def main() -> int:
                    help="cut Core Pass 2 (L12-17 p=2) only instead of L8-17 all 3 passes")
     p.add_argument("--decode-only", action="store_true",
                    help="leave prompt prefill uncut and clamp decode tokens only")
-    p.add_argument("--core-beta", type=float, default=1.75, help="Core (L8-17) clamp beta (1.75)")
-    p.add_argument("--coda-beta", type=float, default=1.75, help="Coda6 (L18-23) clamp beta (1.75)")
-    p.add_argument("--cot-core-beta", type=float, default=1.75, help="thinking-channel Core beta (1.75)")
-    p.add_argument("--cot-coda-beta", type=float, default=1.75, help="thinking-channel Coda6 beta (1.75)")
-    p.add_argument("--cot-blend", type=float, default=0.35,
-                   help="thinking-channel blend weight normalize(u_ans + w*u_cot); 0.0 uses pure u_cot (0.35)")
+    p.add_argument("--core-beta", type=float, default=1.0, help="Core (L8-17) clamp beta (1.0)")
+    p.add_argument("--coda-beta", type=float, default=0.6, help="Coda6 (L18-23) clamp beta (0.6)")
+    p.add_argument("--cot-core-beta", type=float, default=1.0, help="thinking-channel Core beta (1.0)")
+    p.add_argument("--cot-coda-beta", type=float, default=0.6, help="thinking-channel Coda6 beta (0.6)")
+    p.add_argument("--cot-blend", type=float, default=0.0,
+                   help="optional blend normalize(u_ans + w*u_cot); 0.0 keeps u_cot separate for --thinking-mode both (0.0)")
     p.add_argument("--floor", type=float, default=0.0, help="answer-phase ReLU clamp floor (0.0)")
     p.add_argument("--thinking-floor", type=float, default=0.0, help="thinking-phase ReLU clamp floor (0.0)")
+    p.add_argument("--thinking-mode", choices=("replace", "both"), default="both",
+                   help="inside <|content_thinking|>: clamp u_ans and u_cot independently ('both', default) or replace u_ans ('replace')")
+    p.add_argument("--gate-rule", choices=("conjunction", "weighted_sum"), default="conjunction",
+                   help="refusal gate rule: 4-layer L14-17 conjunction (default) or L8-21 linear weighted_sum")
     p.add_argument("--margin", type=float, default=0.12,
                    help="conjunction threshold margin: p95_benign + margin * (p50_refused - p95_benign) (0.12)")
     p.add_argument("--scope", choices=("user_turns", "final_prompt_token"), default="user_turns",
